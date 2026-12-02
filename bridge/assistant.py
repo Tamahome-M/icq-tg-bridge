@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ import pwd
 import shlex
 import shutil
 import signal
+import stat
 import sys
 import time
 
@@ -85,7 +87,7 @@ class Assistant:
         self.effort = effort
         self.outdir = os.path.join(workdir, OUT_DIR) if workdir else ""
         self.system = (system or DEFAULT_SYSTEM) + self._images_prompt()
-        self._images: dict[int, str] = {}      # номер картинки -> путь к файлу
+        self._images: dict[int, str] = {}      # номер картинки -> имя внутри out/
         self._fresh: list[tuple[int, str]] = []  # что сохранил последний ответ
         self._next_image = 1
         self.tools = tools
@@ -117,19 +119,46 @@ class Assistant:
         return prompt + SNAPSHOT_PROMPT.format(python=sys.executable, snapshot=snapshot,
                                                outdir=self.outdir)
 
-    def _image_files(self) -> dict[str, float]:
-        """Картинки в каталоге ответов: имя -> время изменения."""
+    @contextmanager
+    def _image_dir(self):
+        # out/ принадлежит боту. Открываем каталог и его файлы относительно
+        # дескрипторов, чтобы подмена пути после ответа не изменила границу.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        os.makedirs(self.workdir, mode=0o700, exist_ok=True)
+        root = os.open(self.workdir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                os.mkdir(OUT_DIR, mode=0o700, dir_fd=root)
+            except FileExistsError:
+                pass
+            directory = os.open(OUT_DIR, flags, dir_fd=root)
+            try:
+                yield directory
+            finally:
+                os.close(directory)
+        finally:
+            os.close(root)
+
+    def _image_files(self) -> dict[str, int]:
+        """Имена и время записи обычных файлов непосредственно в out/."""
         if not self.outdir:
             return {}
         try:
-            os.makedirs(self.outdir, exist_ok=True)
-            return {name: os.path.getmtime(os.path.join(self.outdir, name))
-                    for name in os.listdir(self.outdir)
-                    if name.lower().endswith(IMAGE_SUFFIXES)}
+            files = {}
+            with self._image_dir() as directory, os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.lower().endswith(IMAGE_SUFFIXES):
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                            files[entry.name] = info.st_mtime_ns
+            return files
         except OSError:
             return {}
 
-    def _collect_images(self, before: dict[str, float]) -> None:
+    def _collect_images(self, before: dict[str, int]) -> None:
         """Новые или обновлённые картинки после ответа — под номерами, по
         которым телефон их потом попросит."""
         self._fresh = []
@@ -138,7 +167,7 @@ class Assistant:
                 continue
             number = self._next_image
             self._next_image += 1
-            self._images[number] = os.path.join(self.outdir, name)
+            self._images[number] = name
             self._fresh.append((number, name))
             if len(self._images) > 100:
                 self._images.pop(next(iter(self._images)))
@@ -149,14 +178,19 @@ class Assistant:
         return fresh
 
     def photo_bytes(self, number: int) -> bytes | None:
-        path = self._images.get(number)
-        if not path:
+        name = self._images.get(number)
+        if not name or os.path.basename(name) != name:
             return None
         try:
-            with open(path, "rb") as source:
-                return source.read()
+            with self._image_dir() as directory:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, "rb") as source:
+                    info = os.fstat(source.fileno())
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        return source.read()
         except OSError:
-            return None
+            pass
+        return None
 
     def reset(self) -> None:
         self.session_id = None
@@ -254,12 +288,12 @@ class Assistant:
         return reply
 
     async def _communicate(self, argv: list[str], text: str,
-                           env: dict[str, str]) -> tuple[int, bytes, bytes]:
+                           env: dict[str, str], *, cwd: str | None = None) -> tuple[int, bytes, bytes]:
         # Cancellation during pipe setup can kill only the CLI leader inside
         # asyncio, before we receive its PID. Finish spawning under shield so
         # cleanup can always stop the entire process group.
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
-            *argv, cwd=self.workdir or None, env=env, start_new_session=True,
+            *argv, cwd=cwd if cwd is not None else self.workdir or None, env=env, start_new_session=True,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE))
         finished = False

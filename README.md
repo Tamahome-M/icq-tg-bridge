@@ -646,6 +646,54 @@ CLI задаются в `args`, например `--profile phone`.
 [официальной документации OpenAI](https://learn.chatgpt.com/docs/non-interactive-mode),
 [вход на сервере — здесь](https://learn.chatgpt.com/docs/auth).
 
+### Изолированный Codex с браузером на Gentoo
+
+Режим `sandbox = "podman"` запускает Codex CLI и отдельный Chromium от имени
+пользователя службы в rootless Podman. Контейнер получает один каталог данных
+сервера под именем `/work`. Программы и системные библиотеки он читает из
+образа, временные файлы пишет во внутренний tmpfs. Контакт может искать в
+интернете, пользоваться сайтами и присылать изображения. Вкладки остаются
+открытыми между сообщениями. Профиль Chromium хранится в `workdir/browser`,
+вход Codex — в `workdir/home/.codex`. Порт управления браузером слушает
+только внутри контейнера. Предоставляйте отдельный рабочий каталог для каждого моста.
+
+1. Установите Podman с поддержкой rootless, `pasta` (пакет `passt`) и утилитами
+   `newuidmap` / `newgidmap`. У пользователя службы должны быть свои свободные
+   диапазоны в `/etc/subuid` и `/etc/subgid`. Под обычной учётной записью
+   моста результат следующей проверки должен быть `true`. Соберите образ под
+   этой же учётной записью. [Настройка rootless Podman](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md)
+
+   ```sh
+   install -d -m 700 -o icqbridge -g icqbridge /var/lib/telemotomax-codex
+   su -s /bin/sh icqbridge -c 'podman info --format "{{.Host.Security.Rootless}}"'
+   su -s /bin/sh icqbridge -c 'cd /opt/icq-tg-bridge && podman build -t localhost/telemotomax-codex:1 contrib/codex-podman'
+   ```
+
+2. Запишите эти параметры в `/opt/icq-tg-bridge/config.toml`.
+
+   ```toml
+   [codex]
+   enabled = true
+   sandbox = "podman"
+   workdir = "/var/lib/telemotomax-codex"
+   search = true
+   args = ""
+   ```
+
+3. Выполните вход для контейнера, откройте адрес из терминала в своём браузере
+   и введите код устройства. Затем перезапустите мост.
+
+   ```sh
+   su -s /bin/sh icqbridge -c 'cd /opt/icq-tg-bridge && .venv/bin/python run.py login codex'
+   rc-service icq-tg-bridge restart
+   ```
+
+В чате можно написать «Открой example.org и пришли снимок страницы», а затем
+«Какой заголовок у этой вкладки?». Для рисунка попросите «Нарисуй маяк на
+закате и пришли картинку». Мост получает из `/work/out` новые и обновлённые
+файлы PNG или JPEG и отдаёт их через обычный просмотрщик телефона. Генерация
+моделью использует возможности аккаунта Codex. Скриншоты делает Chromium.
+
 ## Статус в Jimm управляет доставкой
 
 Статус, выставленный на телефоне, решает, что до него доезжает:
@@ -1423,7 +1471,7 @@ for t in tests/test_*.py; do .venv/bin/python "$t" || echo "СБОЙ: $t"; done
 | `command`, `workdir` | `codex`, `codex` | программа и рабочий каталог |
 | `model`, `effort` | пусто, `low` | модель из CLI и усилие рассуждения |
 | `system` | встроенная подсказка | короткие ответы по-русски для телефона |
-| `sandbox`, `search` | `read-only`, `true` | песочница команд и поиск в сети |
+| `sandbox`, `search` | `read-only`, `true` | режим запуска (включая `podman` с личным браузером) и встроенный веб-поиск |
 | `args` | пусто | дополнительные глобальные аргументы до `exec` |
 | `timeout`, `session_hours` | `300`, `0` | ожидание в секундах и сброс после часов тишины |
 | `title`, `group` | `Codex`, `Боты` | имя контакта и группа |

@@ -1,0 +1,104 @@
+"""Rootless Podman workspace shared by this contact's Codex CLI and browser."""
+
+import asyncio
+import csv
+import hashlib
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from .assistant import AssistantError
+
+
+IMAGE = "localhost/telemotomax-codex:1"
+LABEL = "org.telemotomax.codex-workspace"
+BROWSER_ARGS = ["--cdp-endpoint", "http://127.0.0.1:9222", "--output-dir", "/work/out"]
+log = logging.getLogger("codex")
+
+
+class PodmanSession:
+    def __init__(self, workdir: str):
+        self.root = Path(workdir).resolve()
+        self.key = hashlib.sha256(os.fsencode(self.root)).hexdigest()
+        self.name = "telemotomax-codex-" + self.key[:20]
+        self.container = ""
+
+    @property
+    def available(self):
+        return os.geteuid() != 0 and shutil.which("podman") is not None
+
+    def run_options(self):
+        if not self.available:
+            raise AssistantError("нужен rootless Podman под пользователем службы")
+        if self.root == Path("/") or self.root == Path.home() or self.root == Path(__file__).resolve().parents[1]:
+            raise AssistantError("для [codex] workdir нужен отдельный каталог")
+        mount = io.StringIO()
+        csv.writer(mount, lineterminator="").writerow(
+            ["type=bind", "src=" + str(self.root), "dst=/work", "bind-nonrecursive"])
+        return ["--pull=never", "--userns=keep-id", "--user", f"{os.getuid()}:{os.getgid()}",
+                "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
+                "--http-proxy=false", "--image-volume=ignore", "--network=pasta",
+                "--pid=private", "--ipc=private",
+                "--env=HOME=/work/home", "--env=CODEX_HOME=/work/home/.codex",
+                "--mount", mount.getvalue(), "--workdir=/work"]
+
+    @staticmethod
+    def _control(*args):
+        result = subprocess.run(["podman", *args], cwd="/", capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            reason = result.stderr.strip().splitlines()
+            raise AssistantError(reason[-1] if reason else f"podman {args[0]}: {result.returncode}")
+        return result.stdout.strip()
+
+    def _start(self):
+        options = self.run_options()
+        exists = subprocess.run(["podman", "container", "exists", self.name], cwd="/", timeout=15)
+        if exists.returncode not in (0, 1):
+            raise AssistantError("не удалось открыть хранилище rootless Podman")
+        if exists.returncode == 1:
+            self._control("create", "--rm", "--init", "--name", self.name,
+                          "--label", f"{LABEL}={self.key}", *options, IMAGE)
+        data = json.loads(self._control("container", "inspect", self.name))[0]
+        if (data["Config"].get("Labels") or {}).get(LABEL) != self.key:
+            raise AssistantError("имя контейнера Codex занято")
+        # System containers.conf can add host volumes even to a new container.
+        mounts = [(m["Type"], m["Source"], m["Destination"]) for m in data["Mounts"]]
+        if mounts != [("bind", str(self.root), "/work")] or not data["HostConfig"]["ReadonlyRootfs"]:
+            if exists.returncode == 1:
+                self._control("rm", data["Id"])
+            raise AssistantError("контейнер Codex должен монтировать только workdir в /work")
+        self.container = data["Id"]
+        if not data["State"]["Running"]:
+            self._control("start", self.container)
+        return self.container
+
+    async def start(self):
+        # Wait for any in-flight creation on cancellation so close() can reap it.
+        task = asyncio.create_task(asyncio.to_thread(self._start))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            await self.close()
+            raise
+
+    async def close(self):
+        if self.container:
+            container = self.container
+            try:
+                await asyncio.to_thread(self._control, "stop", "--ignore", "--time=3", container)
+                self.container = ""
+            except (OSError, subprocess.SubprocessError, AssistantError) as exc:
+                log.warning("не удалось остановить контейнер Codex: %s", exc)
+
+    def login(self, command):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        container = self._start()
+        flags = ["--interactive", "--tty"] if sys.stdin.isatty() else ["--interactive"]
+        return subprocess.run(["podman", "exec", *flags, container, command,
+                               "login", "--device-auth"], cwd="/").returncode

@@ -198,8 +198,8 @@ async def run_bridge(directory):
     bridge.oscar.deliver, bridge.oscar.notify_typing = deliver, notify
     async def codex_run(argv, text): questions.append(("codex", text)); return result("Ответ Codex", "cx")
     async def claude_run(argv, text): questions.append(("claude", text)); return {"type":"result","result":"Ответ Claude","session_id":"cl"}
-    bridge.codex = CodexAssistant(run=codex_run)
-    bridge.assistant = Assistant(run=claude_run)
+    bridge.codex = CodexAssistant(workdir=cfg.codex_workdir, run=codex_run)
+    bridge.assistant = Assistant(workdir=cfg.assistant_workdir, run=claude_run)
     await bridge.refresh_roster()
     cx, cl = (bridge.storage.contact_by_peer(peer) for peer in (CODEX_PEER, ASSISTANT_PEER))
     assert cx and cl and cx.uin != cl.uin and cx.title == "Codex" and cx.kind == "bot"
@@ -230,8 +230,10 @@ async def run_bridge(directory):
     # Одинаковые номера картинок у двух ботов не пересекаются.
     for bot, color in ((bridge.codex,"red"),(bridge.assistant,"blue")):
         out = io.BytesIO(); Image.new("RGB",(5,5),color).save(out,format="PNG")
-        path = directory / (color + ".png"); path.write_bytes(out.getvalue())
-        bot._images[1] = str(path)
+        before = bot._image_files()
+        path = Path(bot.outdir) / (color + ".png")
+        path.write_bytes(out.getvalue())
+        bot._collect_images(before)
     one = await bridge.fetch_attachment(cx.uin,"photo:1")
     two = await bridge.fetch_attachment(cl.uin,"photo:1")
     assert one and two and one != two

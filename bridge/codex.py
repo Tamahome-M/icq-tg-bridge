@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+import subprocess
 import time
 
-from .assistant import Assistant, AssistantError
+from .assistant import Assistant, AssistantError, IMAGES_PROMPT
+from .codex_podman import BROWSER_ARGS, PodmanSession
 
 log = logging.getLogger("codex")
 CODEX_PEER = -999_999_999_999_998
@@ -19,16 +22,25 @@ class CodexAssistant(Assistant):
                  effort: str = "low", system: str = "", sandbox: str = "read-only",
                  search: bool = True, args: str = "", timeout: float = 300,
                  session_hours: float = 0, run=None):
-        if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
-            raise ValueError("[codex] sandbox: read-only, workspace-write или danger-full-access")
+        if sandbox not in ("read-only", "workspace-write", "danger-full-access", "podman"):
+            raise ValueError("[codex] sandbox: read-only, workspace-write, danger-full-access или podman")
+        self.podman = PodmanSession(workdir) if sandbox == "podman" else None
         self.sandbox = sandbox
         self.search = search
         self._generation = 0
-        super().__init__(command, workdir, model, effort, system, None, args,
+        super().__init__(command, str(self.podman.root) if self.podman else workdir, model, effort, system, None, args,
                          timeout, session_hours, run)
 
     def _images_prompt(self) -> str:
+        if self.podman:
+            return (IMAGES_PROMPT.format(outdir="/work/out")
+                    + " Работай с веб-страницами в своём браузере через инструменты browser. "
+                    "При генерации изображения скопируй готовый файл непосредственно в /work/out.")
         return super()._images_prompt() if self.sandbox != "read-only" else ""
+
+    @property
+    def available(self) -> bool:
+        return self.podman.available if self.podman else super().available
 
     def reset(self) -> None:
         self._generation += 1
@@ -36,9 +48,14 @@ class CodexAssistant(Assistant):
 
     def argv(self, resume: str | None) -> list[str]:
         # Настройки перед exec применяются и к новому запуску, и к resume.
-        cmd = [self.command, "--ask-for-approval", "never", "--sandbox", self.sandbox,
+        # Podman provides the OS boundary for the CLI, its tools and Chromium.
+        mode = "danger-full-access" if self.podman else self.sandbox
+        cmd = [self.command, "--ask-for-approval", "never", "--sandbox", mode,
                "-c", "developer_instructions=" + json.dumps(self.system, ensure_ascii=False),
                "-c", 'web_search="live"' if self.search else 'web_search="disabled"']
+        if self.podman:
+            cmd += ["-c", 'mcp_servers.browser.command="playwright-mcp"',
+                    "-c", "mcp_servers.browser.args=" + json.dumps(BROWSER_ARGS)]
         if self.model:
             cmd += ["--model", self.model]
         if self.effort:
@@ -107,15 +124,26 @@ class CodexAssistant(Assistant):
 
     async def _spawn(self, argv: list[str], text: str) -> dict | None:
         if not self.available:
+            if self.podman:
+                raise AssistantError("нужен rootless Podman под пользователем службы")
             raise AssistantError(f"программа {self.command!r} не найдена")
         env = dict(os.environ)
         env.setdefault("TERM", "dumb")
         started = time.monotonic()
         try:
-            returncode, out, err = await self._communicate(argv, text, env)
-        except asyncio.TimeoutError as exc:
+            if self.podman:
+                container = await self.podman.start()
+                # A crashed bridge can leave podman exec's remote process alive.
+                argv = ["podman", "exec", "--interactive", container, "timeout", "--kill-after=3s",
+                        str(max(1, math.ceil(self.timeout))), *argv]
+            returncode, out, err = await self._communicate(argv, text, env, cwd="/" if self.podman else None)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
+            if self.podman:
+                await self.podman.close()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise AssistantError(f"не ответил за {int(self.timeout)} с") from exc
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             raise AssistantError(f"не запустился: {exc}") from exc
         stderr = err.decode(errors="replace").strip()
         reply = self._parse(out)

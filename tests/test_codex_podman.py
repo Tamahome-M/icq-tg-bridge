@@ -1,0 +1,107 @@
+"""Exercise the installed Podman image and real browser with no account or model call."""
+
+import asyncio
+from contextlib import asynccontextmanager
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bridge.codex import CodexAssistant
+from bridge.codex_podman import BROWSER_ARGS
+
+
+@asynccontextmanager
+async def browser_client(container):
+    proc = await asyncio.create_subprocess_exec(
+        "podman", "exec", "-i", container, "playwright-mcp", *BROWSER_ARGS,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024)
+    next_id = 0
+
+    def send(message):
+        proc.stdin.write((json.dumps(dict(jsonrpc="2.0", **message)) + "\n").encode())
+
+    async def request(method, params):
+        nonlocal next_id
+        next_id += 1
+        send({"id": next_id, "method": method, "params": params})
+        await proc.stdin.drain()
+        while line := await asyncio.wait_for(proc.stdout.readline(), timeout=30):
+            reply = json.loads(line)
+            if reply.get("id") == next_id:
+                assert "error" not in reply, reply.get("error")
+                return reply["result"]
+        raise AssertionError("Playwright MCP closed stdout")
+
+    async def tool(name, **arguments):
+        result = await request("tools/call", {"name": name, "arguments": arguments})
+        messages = "\n".join(item["text"] for item in result["content"] if item["type"] == "text")
+        assert not result.get("isError"), messages
+        return messages
+
+    try:
+        await request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                     "clientInfo": {"name": "bridge-test", "version": "1"}})
+        send({"method": "notifications/initialized"})
+        yield tool
+    finally:
+        proc.stdin.close()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+
+async def main():
+    with tempfile.TemporaryDirectory(prefix="tmm-codex-podman-") as temp:
+        parent = Path(temp)
+        root = parent / "codex"
+        root.mkdir()
+        private = parent / "bridge-private"
+        private.write_text("host fixture")
+        bot = CodexAssistant(workdir=str(root), sandbox="podman")
+        before = bot._image_files()
+        fixture = root / "site"
+        fixture.mkdir()
+        (fixture / "index.html").write_text(
+            '<title>Bridge test</title><button onclick="document.title=\'Clicked\';'
+            "sessionStorage.setItem('clicked','yes')\">Test</button>")
+        try:
+            cid = await bot.podman.start()
+            def inside(*args):
+                return subprocess.check_output(["podman", "exec", cid, *args], text=True, timeout=30)
+            inside("test", "!", "-e", str(private))
+            inside("test", "!", "-S", "/run/podman/podman.sock")
+            inside("codex", "--version")
+            inside(*bot.argv(None)[:-1], "--help")
+            inside("python3", "-c", "from PIL import Image; Image.new('RGB',(8,8),'red').save('/work/out/drawing.png')")
+            subprocess.run(["podman", "exec", "-d", cid, "python3", "-m", "http.server", "18082",
+                            "--bind", "127.0.0.1", "--directory", "/work/site"], check=True)
+            async with browser_client(cid) as tool:
+                snapshot = await tool("browser_navigate", url="http://127.0.0.1:18082/")
+                button = re.search(r'button "Test".*?\[ref=([^\]]+)', snapshot)
+                assert button, snapshot
+                await tool("browser_click", element="Test", ref=button[1])
+            assert await bot.podman.start() == cid
+            async with browser_client(cid) as tool:
+                tabs = await tool("browser_tabs", action="list")
+                assert "Clicked" in tabs, tabs
+                answer = await tool("browser_evaluate", function="() => sessionStorage.getItem('clicked')")
+                assert '"yes"' in answer, answer
+                await tool("browser_take_screenshot", type="png", filename="screen.png")
+            bot._collect_images(before)
+            images = bot.take_images()
+            assert {name for _, name in images} == {"drawing.png", "screen.png"}, images
+            for number, _ in images:
+                assert bot.photo_bytes(number).startswith(b"\x89PNG\r\n\x1a\n")
+        finally:
+            await bot.podman.close()
+        print("PODMAN VERIFIED: private mount, CLI, drawing, browser click, live tab, screenshot, photo handoff")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

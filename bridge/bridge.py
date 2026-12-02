@@ -143,14 +143,14 @@ class Bridge:
         self.assistant: Assistant | None = None
         self.codex: CodexAssistant | None = None
         if cfg.codex_enabled:
-            os.makedirs(cfg.codex_workdir, exist_ok=True)
+            os.makedirs(cfg.codex_workdir, mode=0o700, exist_ok=True)
             self.codex = CodexAssistant(
                 cfg.codex_command, cfg.codex_workdir, cfg.codex_model,
                 cfg.codex_effort, cfg.codex_system, cfg.codex_sandbox,
                 cfg.codex_search, cfg.codex_args, cfg.codex_timeout, cfg.codex_session_hours)
             if not self.codex.available:
-                log.warning("контакт %s включён, но %r не найден — вопросы закончатся ошибкой",
-                            cfg.codex_title, cfg.codex_command)
+                log.warning("контакт %s включён, но %s недоступен",
+                            cfg.codex_title, "rootless Podman" if self.codex.podman else cfg.codex_command)
         if cfg.assistant_enabled:
             # Сеансы claude лежат в ~/.claude по рабочему каталогу — держим
             # ему свой, чтобы разговор продолжался и не цеплял чужих CLAUDE.md.
@@ -2011,6 +2011,8 @@ class Bridge:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self.codex and self.codex.podman:
+                await self.codex.podman.close()
             self._network_tasks.clear()
             self._network_ready.clear()
             self._typing.clear()

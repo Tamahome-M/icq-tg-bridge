@@ -4,6 +4,7 @@
   python3 run.py login       — один раз войти в аккаунт Telegram
   python3 run.py login max   — один раз войти в аккаунт MAX (если включён)
   python3 run.py login express — один раз войти в аккаунт eXpress (если включён)
+  python3 run.py login codex — вход в Codex внутри настроенного контейнера Podman
   python3 run.py             — запустить мост
 """
 
@@ -127,6 +128,17 @@ async def main() -> int:
     for line in describe(cfg):
         logging.getLogger("bridge").info("настройки: %s", line)
 
+    if sys.argv[1:] == ["login", "codex"]:
+        from bridge.assistant import AssistantError
+        from bridge.codex_podman import PodmanSession
+        if cfg.codex_sandbox != "podman":
+            print("Для входа в контейнер укажите [codex] sandbox = \"podman\".", file=sys.stderr)
+            return 1
+        try:
+            return PodmanSession(cfg.codex_workdir).login(cfg.codex_command)
+        except (OSError, AssistantError) as exc:
+            print(f"Вход в Codex не удался: {exc}", file=sys.stderr)
+            return 1
     bridge = Bridge(cfg)
 
     if len(sys.argv) > 1 and sys.argv[1] == "login":
