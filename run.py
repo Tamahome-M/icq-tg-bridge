@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -88,7 +89,6 @@ def bridge_version() -> str:
     """
     here = os.path.dirname(os.path.abspath(__file__))
     try:
-        import subprocess
         out = subprocess.run(["git", "-C", here, "log", "-1", "--format=%h %cd",
                               "--date=format:%d.%m.%Y %H:%M"],
                              capture_output=True, text=True, timeout=5)
@@ -136,7 +136,7 @@ async def main() -> int:
             return 1
         try:
             return PodmanSession(cfg.codex_workdir).login(cfg.codex_command)
-        except (OSError, AssistantError) as exc:
+        except (OSError, subprocess.SubprocessError, AssistantError) as exc:
             print(f"Вход в Codex не удался: {exc}", file=sys.stderr)
             return 1
     bridge = Bridge(cfg)

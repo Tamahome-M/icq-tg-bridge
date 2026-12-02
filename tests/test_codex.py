@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bridge.assistant import ASSISTANT_PEER, Assistant, AssistantError
@@ -59,6 +60,18 @@ async def run_adapter():
     replies.append(result("Срок"))
     assert await bot.ask("Шесть") == "Срок" and "resume" not in calls[-1][0]
     assert 'web_search="disabled"' in CodexAssistant(search=False).argv(None)
+    with tempfile.TemporaryDirectory() as work:
+        isolated = CodexAssistant(workdir=work, sandbox="podman")
+        assert "/work/out" in isolated.system and work not in isolated.system
+        assert 'mcp_servers.browser.command="playwright-mcp"' in isolated.argv(None)
+        with patch("bridge.codex_podman.shutil.which", return_value=None), \
+                patch.object(isolated, "_communicate", side_effect=AssertionError("started host CLI")):
+            try:
+                await isolated.ask("проверка")
+            except AssistantError as error:
+                assert "rootless Podman" in str(error)
+            else:
+                raise AssertionError("missing container backend was ignored")
     try:
         CodexAssistant(sandbox="invalid")
     except ValueError:

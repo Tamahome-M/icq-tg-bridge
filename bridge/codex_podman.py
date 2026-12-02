@@ -48,7 +48,8 @@ class PodmanSession:
     def run_options(self):
         if not self.available:
             raise AssistantError("нужен rootless Podman под пользователем службы")
-        if self.root == Path("/") or self.root == Path.home() or self.root == Path(__file__).resolve().parents[1]:
+        service_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        if any(path.is_relative_to(self.root) for path in (service_home, Path(__file__).resolve().parents[1])):
             raise AssistantError("для [codex] workdir нужен отдельный каталог")
         mount = io.StringIO()
         csv.writer(mount, lineterminator="").writerow(
@@ -69,26 +70,35 @@ class PodmanSession:
             raise AssistantError(reason[-1] if reason else f"podman {args[0]}: {result.returncode}")
         return result.stdout.strip()
 
-    def _start(self):
+    def _verified_options(self):
         options = self.run_options()
         if not self.container and self._control("info", "--format", "{{.Host.Security.Rootless}}") != "true":
             raise AssistantError("для Codex нужен локальный rootless Podman")
-        exists = subprocess.run([*PODMAN, "container", "exists", self.name], cwd="/",
-                                env=self.environment(), timeout=15)
-        if exists.returncode not in (0, 1):
-            raise AssistantError("не удалось открыть хранилище rootless Podman")
-        if exists.returncode == 1:
-            self._control("create", "--rm", "--init", "--name", self.name,
-                          "--label", f"{LABEL}={self.key}", *options, IMAGE)
-        data = json.loads(self._control("container", "inspect", self.name))[0]
+        return options
+
+    def _inspect(self, reference, created):
+        data = json.loads(self._control("container", "inspect", reference))[0]
         if (data["Config"].get("Labels") or {}).get(LABEL) != self.key:
             raise AssistantError("имя контейнера Codex занято")
         # System containers.conf can add host volumes even to a new container.
         mounts = [(m["Type"], m["Source"], m["Destination"]) for m in data["Mounts"]]
         if mounts != [("bind", str(self.root), "/work")] or not data["HostConfig"]["ReadonlyRootfs"]:
-            if exists.returncode == 1:
+            if created:
                 self._control("rm", data["Id"])
             raise AssistantError("контейнер Codex должен монтировать только workdir в /work")
+        return data
+
+    def _start(self):
+        options = self._verified_options()
+        exists = subprocess.run([*PODMAN, "container", "exists", self.name], cwd="/",
+                                env=self.environment(), timeout=15)
+        if exists.returncode not in (0, 1):
+            raise AssistantError("не удалось открыть хранилище rootless Podman")
+        created = exists.returncode == 1
+        if created:
+            self._control("create", "--rm", "--init", "--name", self.name,
+                          "--label", f"{LABEL}={self.key}", *options, IMAGE)
+        data = self._inspect(self.name, created)
         self.container = data["Id"]
         if not data["State"]["Running"]:
             self._control("start", self.container)
@@ -114,10 +124,15 @@ class PodmanSession:
                 log.warning("не удалось остановить контейнер Codex: %s", exc)
 
     def login(self, command):
-        if not self.available:
-            raise AssistantError("нужен rootless Podman под пользователем службы")
+        options = self._verified_options()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        container = self._start()
         flags = ["--interactive", "--tty"] if sys.stdin.isatty() else ["--interactive"]
-        return subprocess.run([*PODMAN, "exec", *flags, container, command,
-                               "login", "--device-auth"], cwd="/", env=self.environment()).returncode
+        container = self._control("create", "--rm", "--init", *flags, "--label", f"{LABEL}={self.key}",
+                                  *options, IMAGE, command, "login", "--device-auth")
+        try:
+            self._inspect(container, created=True)
+            return subprocess.run([*PODMAN, "start", "--attach", "--interactive", container],
+                                  cwd="/", env=self.environment()).returncode
+        finally:
+            # An interrupted device login must not keep a spare container running.
+            self._control("rm", "--force", "--ignore", container)

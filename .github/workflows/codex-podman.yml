@@ -34,4 +34,4 @@ jobs:
       - name: Build image as the runner user
         run: podman build -t localhost/telemotomax-codex:1 contrib/codex-podman
       - name: Check isolated files, browser session and pictures
-        run: python3 tests/test_codex_podman.py
+        run: python3 tests/test_codex_podman.py --live

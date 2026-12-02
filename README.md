@@ -657,23 +657,30 @@ CLI задаются в `args`, например `--profile phone`.
 вход Codex — в `workdir/home/.codex`. Порт управления браузером слушает
 только внутри контейнера. Предоставляйте отдельный рабочий каталог для каждого моста.
 
-1. Установите Podman с поддержкой rootless, `pasta` (пакет `passt`) и утилитами
-   `newuidmap` / `newgidmap`. У пользователя службы должны быть свои свободные
-   диапазоны в `/etc/subuid` и `/etc/subgid`. Под обычной учётной записью
+1. На Gentoo с OpenRC установите `app-containers/podman` и `net-misc/passt`.
+   Для rootless нужны `newuidmap` / `newgidmap` и свободные диапазоны
+   для пользователя `icqbridge` в `/etc/subuid` и `/etc/subgid`. Под учётной записью
    моста результат следующей проверки должен быть `true`. Соберите образ под
    этой же учётной записью. [Настройка rootless Podman](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md)
 
    ```sh
+   emerge --ask app-containers/podman net-misc/passt
    install -d -m 700 -o icqbridge -g icqbridge /var/lib/telemotomax-codex
    su -s /bin/sh icqbridge -c 'podman info --format "{{.Host.Security.Rootless}}"'
    su -s /bin/sh icqbridge -c 'cd /opt/icq-tg-bridge && podman build -t localhost/telemotomax-codex:1 contrib/codex-podman'
    ```
+
+   Проверить браузер и выдачу картинки до входа в аккаунт можно командой
+   `su -s /bin/sh icqbridge -c 'cd /opt/icq-tg-bridge && python3 tests/test_codex_podman.py --live'`.
+   Она создаёт временный профиль, нажимает кнопку на тестовой странице
+   и получает её снимок через тот же обработчик фотографий, что и телефон.
 
 2. Запишите эти параметры в `/opt/icq-tg-bridge/config.toml`.
 
    ```toml
    [codex]
    enabled = true
+   command = "codex"
    sandbox = "podman"
    workdir = "/var/lib/telemotomax-codex"
    search = true

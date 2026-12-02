@@ -1,5 +1,6 @@
 """Exercise the installed Podman image and real browser with no account or model call."""
 
+import argparse
 import asyncio
 from contextlib import asynccontextmanager
 import json
@@ -11,7 +12,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bridge.codex import CodexAssistant
-from bridge.codex_podman import BROWSER_ARGS
+from bridge.codex_podman import BROWSER_ARGS, PodmanSession
 
 
 @asynccontextmanager
@@ -76,32 +77,60 @@ async def main():
                 return subprocess.check_output(["podman", "exec", cid, *args], text=True, timeout=30)
             inside("test", "!", "-e", str(private))
             inside("test", "!", "-S", "/run/podman/podman.sock")
+            login = root / "login-fixture"
+            login.write_text('#!/bin/sh\n[ "$1" = login ] && [ "$2" = --device-auth ] && touch /work/login-ok\n')
+            login.chmod(0o700)
+            assert await asyncio.to_thread(PodmanSession(str(root)).login, "/work/login-fixture") == 0
+            assert (root / "login-ok").is_file()
             inside("codex", "--version")
-            inside(*bot.argv(None)[:-1], "--help")
-            inside("python3", "-c", "from PIL import Image; Image.new('RGB',(8,8),'red').save('/work/out/drawing.png')")
+            assert re.search(r"^image_generation\s+\S+\s+true$", inside("codex", "features", "list"), re.M)
+            cli = bot.argv(None)
+            inside(*cli[:-1], "--help")
+            servers = json.loads(inside(*cli[:cli.index("exec")], "mcp", "list", "--json"))
+            assert any(s["name"] == "browser" and s["enabled"]
+                       and s["transport"]["command"] == "playwright-mcp" for s in servers), servers
             subprocess.run(["podman", "exec", "-d", cid, "python3", "-m", "http.server", "18082",
                             "--bind", "127.0.0.1", "--directory", "/work/site"], check=True)
             async with browser_client(cid) as tool:
                 snapshot = await tool("browser_navigate", url="http://127.0.0.1:18082/")
                 button = re.search(r'button "Test".*?\[ref=([^\]]+)', snapshot)
                 assert button, snapshot
-                await tool("browser_click", element="Test", ref=button[1])
+                await tool("browser_click", element="Test", target=button[1])
             assert await bot.podman.start() == cid
             async with browser_client(cid) as tool:
                 tabs = await tool("browser_tabs", action="list")
                 assert "Clicked" in tabs, tabs
                 answer = await tool("browser_evaluate", function="() => sessionStorage.getItem('clicked')")
                 assert '"yes"' in answer, answer
-                await tool("browser_take_screenshot", type="png", filename="screen.png")
+                await tool("browser_take_screenshot", type="png", filename="/work/out/screen.png")
             bot._collect_images(before)
-            images = bot.take_images()
-            assert {name for _, name in images} == {"drawing.png", "screen.png"}, images
-            for number, _ in images:
-                assert bot.photo_bytes(number).startswith(b"\x89PNG\r\n\x1a\n")
+            [(screen, name)] = bot.take_images()
+            assert name == "screen.png" and bot.photo_bytes(screen).startswith(b"\x89PNG\r\n\x1a\n")
+
+            # Exercise the bridge's complete question → attachment path without a paid model call.
+            model = root / "draw-fixture"
+            model.write_text(
+                "#!/usr/bin/python3\n"
+                "import sys\n"
+                "from PIL import Image\n"
+                "assert sys.stdin.read() == 'draw'\n"
+                "Image.new('RGB', (8, 8), 'red').save('/work/out/drawing.png')\n"
+                """print('{"type":"item.completed","item":{"type":"agent_message","text":"Drawn"}}')\n"""
+                """print('{"type":"turn.completed"}')\n""")
+            model.chmod(0o700)
+            bot.command = "/work/draw-fixture"
+            assert await bot.ask("draw") == "Drawn"
+            [(number, name)] = bot.take_images()
+            assert name == "drawing.png" and bot.photo_bytes(number).startswith(b"\x89PNG\r\n\x1a\n")
         finally:
             await bot.podman.close()
         print("PODMAN VERIFIED: private mount, CLI, drawing, browser click, live tab, screenshot, photo handoff")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="start the local rootless image and Chromium")
+    if parser.parse_args().live:
+        asyncio.run(main())
+    else:
+        print("SKIP: use --live after building localhost/telemotomax-codex:1")
