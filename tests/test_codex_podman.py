@@ -92,7 +92,10 @@ async def main():
             subprocess.run(["podman", "exec", "-d", cid, "python3", "-m", "http.server", "18082",
                             "--bind", "127.0.0.1", "--directory", "/work/site"], check=True)
             async with browser_client(cid) as tool:
-                snapshot = await tool("browser_navigate", url="http://127.0.0.1:18082/")
+                page = await tool("browser_navigate", url="http://127.0.0.1:18082/")
+                assert "Bridge test" in page, page
+                await tool("browser_snapshot", filename="/work/page.yml")
+                snapshot = inside("cat", "/work/page.yml")
                 button = re.search(r'button "Test".*?\[ref=([^\]]+)', snapshot)
                 assert button, snapshot
                 await tool("browser_click", element="Test", target=button[1])

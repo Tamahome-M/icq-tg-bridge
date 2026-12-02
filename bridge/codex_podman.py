@@ -62,9 +62,9 @@ class PodmanSession:
                 "--mount", mount.getvalue(), "--workdir=/work"]
 
     @staticmethod
-    def _control(*args):
+    def _control(*args, timeout=30):
         result = subprocess.run([*PODMAN, *args], cwd="/", env=PodmanSession.environment(),
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=timeout)
         if result.returncode:
             reason = result.stderr.strip().splitlines()
             raise AssistantError(reason[-1] if reason else f"podman {args[0]}: {result.returncode}")
@@ -96,12 +96,23 @@ class PodmanSession:
             raise AssistantError("не удалось открыть хранилище rootless Podman")
         created = exists.returncode == 1
         if created:
+            # The first keep-id creation can copy image layers to map their owners.
+            # Chromium's own zygote sandbox needs chroot in its private user namespace.
             self._control("create", "--rm", "--init", "--name", self.name,
-                          "--label", f"{LABEL}={self.key}", *options, IMAGE)
+                          "--label", f"{LABEL}={self.key}", *options,
+                          "--cap-add=SYS_CHROOT", IMAGE, timeout=180)
         data = self._inspect(self.name, created)
+        first_use = self.container != data["Id"] or not data["State"]["Running"]
         self.container = data["Id"]
         if not data["State"]["Running"]:
             self._control("start", self.container)
+        if first_use:
+            try:
+                self._control("exec", self.container, "/bin/sh", "/usr/local/bin/phone-browser", "--ready")
+            except (AssistantError, subprocess.TimeoutExpired) as exc:
+                self._control("rm", "--force", "--ignore", self.container)
+                self.container = ""
+                raise AssistantError(f"Chromium в контейнере не запустился: {exc}") from exc
         return self.container
 
     async def start(self):
@@ -128,7 +139,7 @@ class PodmanSession:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         flags = ["--interactive", "--tty"] if sys.stdin.isatty() else ["--interactive"]
         container = self._control("create", "--rm", "--init", *flags, "--label", f"{LABEL}={self.key}",
-                                  *options, IMAGE, command, "login", "--device-auth")
+                                  *options, IMAGE, command, "login", "--device-auth", timeout=180)
         try:
             self._inspect(container, created=True)
             return subprocess.run([*PODMAN, "start", "--attach", "--interactive", container],

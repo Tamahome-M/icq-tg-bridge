@@ -87,7 +87,7 @@ class Assistant:
         self.effort = effort
         self.outdir = os.path.join(workdir, OUT_DIR) if workdir else ""
         self.system = (system or DEFAULT_SYSTEM) + self._images_prompt()
-        self._images: dict[int, str] = {}      # номер картинки -> имя внутри out/
+        self._images: dict[int, tuple[tuple[str, ...], str]] = {}  # номер -> каталог и имя
         self._fresh: list[tuple[int, str]] = []  # что сохранил последний ответ
         self._next_image = 1
         self.tools = tools
@@ -120,32 +120,33 @@ class Assistant:
                                                outdir=self.outdir)
 
     @contextmanager
-    def _image_dir(self):
-        # out/ принадлежит боту. Открываем каталог и его файлы относительно
-        # дескрипторов, чтобы подмена пути после ответа не изменила границу.
+    def _image_dir(self, folders):
+        # Бот может менять каталоги. Каждый компонент открываем относительно
+        # предыдущего дескриптора, включая каталог штатного генератора Codex.
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         os.makedirs(self.workdir, mode=0o700, exist_ok=True)
-        root = os.open(self.workdir, os.O_RDONLY | os.O_DIRECTORY)
+        directory = os.open(self.workdir, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            try:
-                os.mkdir(OUT_DIR, mode=0o700, dir_fd=root)
-            except FileExistsError:
-                pass
-            directory = os.open(OUT_DIR, flags, dir_fd=root)
-            try:
-                yield directory
-            finally:
+            if folders == (OUT_DIR,):
+                try:
+                    os.mkdir(OUT_DIR, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+            for folder in folders:
+                child = os.open(folder, flags, dir_fd=directory)
                 os.close(directory)
+                directory = child
+            yield directory
         finally:
-            os.close(root)
+            os.close(directory)
 
-    def _image_files(self) -> dict[str, int]:
-        """Имена и время записи обычных файлов непосредственно в out/."""
+    def _image_files(self, folders=(OUT_DIR,)) -> dict[str, int]:
+        """Имена и время записи обычных файлов в выбранном каталоге."""
         if not self.outdir:
             return {}
         try:
             files = {}
-            with self._image_dir() as directory, os.scandir(directory) as entries:
+            with self._image_dir(folders) as directory, os.scandir(directory) as entries:
                 for entry in entries:
                     if entry.name.lower().endswith(IMAGE_SUFFIXES):
                         try:
@@ -158,16 +159,16 @@ class Assistant:
         except OSError:
             return {}
 
-    def _collect_images(self, before: dict[str, int]) -> None:
+    def _collect_images(self, before: dict[str, int], folders=(OUT_DIR,)) -> None:
         """Новые или обновлённые картинки после ответа — под номерами, по
         которым телефон их потом попросит."""
         self._fresh = []
-        for name, stamp in sorted(self._image_files().items(), key=lambda kv: kv[1]):
+        for name, stamp in sorted(self._image_files(folders).items(), key=lambda kv: kv[1]):
             if before.get(name) == stamp:
                 continue
             number = self._next_image
             self._next_image += 1
-            self._images[number] = name
+            self._images[number] = (folders, name)
             self._fresh.append((number, name))
             if len(self._images) > 100:
                 self._images.pop(next(iter(self._images)))
@@ -178,11 +179,12 @@ class Assistant:
         return fresh
 
     def photo_bytes(self, number: int) -> bytes | None:
-        name = self._images.get(number)
-        if not name or os.path.basename(name) != name:
+        stored = self._images.get(number)
+        if not stored:
             return None
+        folders, name = stored
         try:
-            with self._image_dir() as directory:
+            with self._image_dir(folders) as directory:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
                 with os.fdopen(fd, "rb") as source:
                     info = os.fstat(source.fileno())

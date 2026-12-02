@@ -274,6 +274,29 @@ async def run_bridge(directory):
     print("  bridge: separate contacts/sessions/images, typing, commands, roster, disabled bot and no Telegram routing OK")
 
 
+async def run_generated(directory):
+    thread = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    generated = directory / "home" / ".codex" / "generated_images" / thread
+    generated.mkdir(parents=True)
+
+    async def model(argv, text):
+        if text in ("original", "edited"):
+            Image.new("RGB", (3, 3), "red").save(generated / (text + ".png"))
+        if text == "edited":
+            Image.new("RGB", (2, 2), "green").save(directory / "out" / "final.png")
+        return result("" if text == "original" else "Ответ", thread)
+
+    bot = CodexAssistant(workdir=str(directory), sandbox="podman", run=model)
+    assert await bot.ask("original") == "Готово."
+    [(number, name)] = bot.take_images()
+    assert name == "original.png" and bot.photo_bytes(number) == (generated / name).read_bytes()
+    await bot.ask("text")
+    assert not bot.take_images(), "a later answer repeated the previous generation"
+    await bot.ask("edited")
+    assert [name for _, name in bot.take_images()] == ["final.png"]
+    print("  generated images: native result, later text and edited copy OK")
+
+
 async def main():
     with tempfile.TemporaryDirectory(prefix="icq-codex-") as temp:
         directory = Path(temp)
@@ -284,6 +307,7 @@ async def main():
         assert cfg.codex_sandbox == "workspace-write" and not cfg.codex_search and cfg.codex_model == "chosen-model"
         assert not cfg.assistant_enabled and not Config().codex_enabled
         await run_adapter()
+        await run_generated(directory / "imagegen")
         await run_process(directory)
         await run_bridge(directory)
     if len(sys.argv)>1:

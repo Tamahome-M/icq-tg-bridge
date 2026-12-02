@@ -9,8 +9,9 @@ import math
 import os
 import subprocess
 import time
+import uuid
 
-from .assistant import Assistant, AssistantError, IMAGES_PROMPT
+from .assistant import Assistant, AssistantError
 from .codex_podman import BROWSER_ARGS, PODMAN, PodmanSession
 
 log = logging.getLogger("codex")
@@ -33,9 +34,12 @@ class CodexAssistant(Assistant):
 
     def _images_prompt(self) -> str:
         if self.podman:
-            return (IMAGES_PROMPT.format(outdir="/work/out")
-                    + " Работай с веб-страницами в своём браузере через инструменты browser. "
-                    "При генерации изображения скопируй готовый файл непосредственно в /work/out.")
+            return (" Работай с веб-страницами в своём браузере через инструменты browser. "
+                    "Для схем и графиков доступен Python с Pillow. "
+                    "Чтобы прислать скриншот или программно нарисованную картинку, "
+                    "сохрани её в PNG или JPEG непосредственно в /work/out. "
+                    "Результат встроенного генератора изображений мост сам найдёт в текущем сеансе. "
+                    "Опиши картинку коротко, она придёт на телефон фотографией.")
         return super()._images_prompt() if self.sandbox != "read-only" else ""
 
     @property
@@ -45,6 +49,14 @@ class CodexAssistant(Assistant):
     def reset(self) -> None:
         self._generation += 1
         super().reset()
+
+    def _generated_dir(self, thread: str | None) -> tuple[str, ...] | None:
+        if self.podman and thread:
+            try:
+                return ("home", ".codex", "generated_images", str(uuid.UUID(thread)))
+            except ValueError:
+                pass
+        return None
 
     def argv(self, resume: str | None) -> list[str]:
         # Настройки перед exec применяются и к новому запуску, и к resume.
@@ -74,6 +86,8 @@ class CodexAssistant(Assistant):
             generation = self._generation
             resume = self.session_id
             before = self._image_files()
+            previous_dir = self._generated_dir(resume)
+            previous_images = self._image_files(previous_dir) if previous_dir else {}
             reply = await self._run(self.argv(resume), text)
             if reply is None and resume:
                 log.info("сеанс %s не найден — начинаю новый", resume[:8])
@@ -88,7 +102,11 @@ class CodexAssistant(Assistant):
                 self.session_id = reply["session_id"]
             self.last_asked = time.time()
             self._collect_images(before)
-            return str(reply.get("result") or "").strip() or "[пустой ответ]"
+            if not self._fresh:
+                generated_dir = self._generated_dir(reply.get("session_id") or resume)
+                if generated_dir:
+                    self._collect_images(previous_images if generated_dir == previous_dir else {}, generated_dir)
+            return str(reply.get("result") or "").strip() or ("Готово." if self._fresh else "[пустой ответ]")
 
     @staticmethod
     def _parse(out: bytes) -> dict | None:
