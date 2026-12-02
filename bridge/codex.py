@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+import subprocess
 import time
+import uuid
 
 from .assistant import Assistant, AssistantError
+from .codex_podman import BROWSER_ARGS, PODMAN, PodmanSession
 
 log = logging.getLogger("codex")
 CODEX_PEER = -999_999_999_999_998
@@ -19,26 +23,51 @@ class CodexAssistant(Assistant):
                  effort: str = "low", system: str = "", sandbox: str = "read-only",
                  search: bool = True, args: str = "", timeout: float = 300,
                  session_hours: float = 0, run=None):
-        if sandbox not in ("read-only", "workspace-write", "danger-full-access"):
-            raise ValueError("[codex] sandbox: read-only, workspace-write или danger-full-access")
+        if sandbox not in ("read-only", "workspace-write", "danger-full-access", "podman"):
+            raise ValueError("[codex] sandbox: read-only, workspace-write, danger-full-access или podman")
+        self.podman = PodmanSession(workdir) if sandbox == "podman" else None
         self.sandbox = sandbox
         self.search = search
         self._generation = 0
-        super().__init__(command, workdir, model, effort, system, None, args,
+        super().__init__(command, str(self.podman.root) if self.podman else workdir, model, effort, system, None, args,
                          timeout, session_hours, run)
 
     def _images_prompt(self) -> str:
+        if self.podman:
+            return (" Работай с веб-страницами в своём браузере через инструменты browser. "
+                    "Для схем и графиков доступен Python с Pillow. "
+                    "Чтобы прислать скриншот или программно нарисованную картинку, "
+                    "сохрани её в PNG или JPEG непосредственно в /work/out. "
+                    "Результат встроенного генератора изображений мост сам найдёт в текущем сеансе. "
+                    "Опиши картинку коротко, она придёт на телефон фотографией.")
         return super()._images_prompt() if self.sandbox != "read-only" else ""
+
+    @property
+    def available(self) -> bool:
+        return self.podman.available if self.podman else super().available
 
     def reset(self) -> None:
         self._generation += 1
         super().reset()
 
+    def _generated_dir(self, thread: str | None) -> tuple[str, ...] | None:
+        if self.podman and thread:
+            try:
+                return ("home", ".codex", "generated_images", str(uuid.UUID(thread)))
+            except ValueError:
+                pass
+        return None
+
     def argv(self, resume: str | None) -> list[str]:
         # Настройки перед exec применяются и к новому запуску, и к resume.
-        cmd = [self.command, "--ask-for-approval", "never", "--sandbox", self.sandbox,
+        # Podman provides the OS boundary for the CLI, its tools and Chromium.
+        mode = "danger-full-access" if self.podman else self.sandbox
+        cmd = [self.command, "--ask-for-approval", "never", "--sandbox", mode,
                "-c", "developer_instructions=" + json.dumps(self.system, ensure_ascii=False),
                "-c", 'web_search="live"' if self.search else 'web_search="disabled"']
+        if self.podman:
+            cmd += ["-c", 'mcp_servers.browser.command="playwright-mcp"',
+                    "-c", "mcp_servers.browser.args=" + json.dumps(BROWSER_ARGS)]
         if self.model:
             cmd += ["--model", self.model]
         if self.effort:
@@ -57,6 +86,8 @@ class CodexAssistant(Assistant):
             generation = self._generation
             resume = self.session_id
             before = self._image_files()
+            previous_dir = self._generated_dir(resume)
+            previous_images = self._image_files(previous_dir) if previous_dir else {}
             reply = await self._run(self.argv(resume), text)
             if reply is None and resume:
                 log.info("сеанс %s не найден — начинаю новый", resume[:8])
@@ -71,7 +102,11 @@ class CodexAssistant(Assistant):
                 self.session_id = reply["session_id"]
             self.last_asked = time.time()
             self._collect_images(before)
-            return str(reply.get("result") or "").strip() or "[пустой ответ]"
+            if not self._fresh:
+                generated_dir = self._generated_dir(reply.get("session_id") or resume)
+                if generated_dir:
+                    self._collect_images(previous_images if generated_dir == previous_dir else {}, generated_dir)
+            return str(reply.get("result") or "").strip() or ("Готово." if self._fresh else "[пустой ответ]")
 
     @staticmethod
     def _parse(out: bytes) -> dict | None:
@@ -107,15 +142,26 @@ class CodexAssistant(Assistant):
 
     async def _spawn(self, argv: list[str], text: str) -> dict | None:
         if not self.available:
+            if self.podman:
+                raise AssistantError("нужен rootless Podman под пользователем службы")
             raise AssistantError(f"программа {self.command!r} не найдена")
-        env = dict(os.environ)
+        env = self.podman.environment() if self.podman else dict(os.environ)
         env.setdefault("TERM", "dumb")
         started = time.monotonic()
         try:
-            returncode, out, err = await self._communicate(argv, text, env)
-        except asyncio.TimeoutError as exc:
+            if self.podman:
+                container = await self.podman.start()
+                # A crashed bridge can leave podman exec's remote process alive.
+                argv = [*PODMAN, "exec", "--interactive", container, "timeout", "--kill-after=3s",
+                        str(max(1, math.ceil(self.timeout)) + 5), *argv]
+            returncode, out, err = await self._communicate(argv, text, env, cwd="/" if self.podman else None)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
+            if self.podman:
+                await self.podman.close()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise AssistantError(f"не ответил за {int(self.timeout)} с") from exc
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             raise AssistantError(f"не запустился: {exc}") from exc
         stderr = err.decode(errors="replace").strip()
         reply = self._parse(out)

@@ -646,6 +646,66 @@ CLI задаются в `args`, например `--profile phone`.
 [официальной документации OpenAI](https://learn.chatgpt.com/docs/non-interactive-mode),
 [вход на сервере — здесь](https://learn.chatgpt.com/docs/auth).
 
+### Изолированный Codex с браузером на Gentoo
+
+Режим `sandbox = "podman"` запускает Codex CLI и отдельный Chromium от имени
+пользователя службы в rootless Podman. Контейнер получает один каталог данных
+сервера под именем `/work`. Программы и системные библиотеки он читает из
+образа, временные файлы пишет во внутренний tmpfs. Контакт может искать в
+интернете, пользоваться сайтами и присылать изображения. Вкладки остаются
+открытыми между сообщениями. Профиль Chromium хранится в `workdir/browser`,
+вход Codex — в `workdir/home/.codex`. Порт управления браузером слушает
+только внутри контейнера. Предоставляйте отдельный рабочий каталог для каждого моста.
+
+1. На Gentoo с OpenRC установите `app-containers/podman` и `net-misc/passt`.
+   Для rootless нужны `newuidmap` / `newgidmap` и свободные диапазоны
+   для пользователя `icqbridge` в `/etc/subuid` и `/etc/subgid`. Под учётной записью
+   моста результат следующей проверки должен быть `true`. Соберите образ под
+   этой же учётной записью. [Настройка rootless Podman](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md)
+
+   ```sh
+   emerge --ask app-containers/podman net-misc/passt
+   install -d -m 700 -o icqbridge -g icqbridge /var/lib/telemotomax-codex
+   su -s /bin/sh icqbridge -c 'podman info --format "{{.Host.Security.Rootless}}"'
+   su -s /bin/sh icqbridge -c 'cd /opt/icq-tg-bridge && podman build -t localhost/telemotomax-codex:1 contrib/codex-podman'
+   ```
+
+   Проверить браузер и выдачу картинки до входа в аккаунт можно командой
+   `su -s /bin/sh icqbridge -c 'cd /opt/icq-tg-bridge && python3 tests/test_codex_podman.py --live'`.
+   Она создаёт временный профиль, нажимает кнопку на тестовой странице
+   и получает её снимок через тот же обработчик фотографий, что и телефон.
+
+2. Запишите эти параметры в `/opt/icq-tg-bridge/config.toml`.
+
+   ```toml
+   [codex]
+   enabled = true
+   command = "codex"
+   sandbox = "podman"
+   workdir = "/var/lib/telemotomax-codex"
+   search = true
+   args = ""
+   ```
+
+3. Выполните вход для контейнера, откройте адрес из терминала в своём браузере
+   и введите код устройства. Затем перезапустите мост.
+
+   ```sh
+   su -s /bin/sh icqbridge -c 'cd /opt/icq-tg-bridge && .venv/bin/python run.py login codex'
+   rc-service icq-tg-bridge restart
+   ```
+
+В чате можно написать «Открой example.org и пришли снимок страницы», а затем
+«Какой заголовок у этой вкладки?». Для рисунка попросите «Нарисуй маяк на
+закате и пришли картинку». Мост отдаёт новые изображения как обычные фотографии
+телефона. Скриншоты и подготовленные файлы берутся из `/work/out`. Картинки
+встроенного генератора мост также забирает из каталога текущего диалога Codex
+в `workdir/home/.codex/generated_images`. Если Codex сохранил готовый вариант
+в `out`, телефон получает его в одном экземпляре. В комплектной версии Codex CLI
+0.169.0 встроенный ImageGen требует подходящего входа и модели с поддержкой
+изображений, для плана Free он выключен. Скриншоты, графики и рисунки через
+Python/Pillow доступны независимо от ImageGen. [Условия в коде Codex CLI](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/spec_plan.rs#L821-L855)
+
 ## Статус в Jimm управляет доставкой
 
 Статус, выставленный на телефоне, решает, что до него доезжает:
@@ -1423,7 +1483,7 @@ for t in tests/test_*.py; do .venv/bin/python "$t" || echo "СБОЙ: $t"; done
 | `command`, `workdir` | `codex`, `codex` | программа и рабочий каталог |
 | `model`, `effort` | пусто, `low` | модель из CLI и усилие рассуждения |
 | `system` | встроенная подсказка | короткие ответы по-русски для телефона |
-| `sandbox`, `search` | `read-only`, `true` | песочница команд и поиск в сети |
+| `sandbox`, `search` | `read-only`, `true` | режим запуска (включая `podman` с личным браузером) и встроенный веб-поиск |
 | `args` | пусто | дополнительные глобальные аргументы до `exec` |
 | `timeout`, `session_hours` | `300`, `0` | ожидание в секундах и сброс после часов тишины |
 | `title`, `group` | `Codex`, `Боты` | имя контакта и группа |

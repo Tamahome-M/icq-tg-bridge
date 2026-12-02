@@ -60,6 +60,16 @@ async def run_images() -> None:
     # Тот же файл перезаписан — это новая картинка.
     await bot.ask("карту")
     assert bot.take_images() == [(2, "map.png")]
+    directory = os.path.join(work, "out")
+    os.symlink("map.png", os.path.join(directory, "link.png"))
+    os.mkfifo(os.path.join(directory, "pipe.png"))
+    assert set(bot._image_files()) == {"map.png"}
+    os.rename(os.path.join(directory, "map.png"), os.path.join(directory, "saved.png"))
+    os.symlink("saved.png", os.path.join(directory, "map.png"))
+    assert bot.photo_bytes(2) is None
+    os.rename(directory, os.path.join(work, "old-out"))
+    os.symlink("old-out", directory)
+    assert bot._image_files() == {} and bot.photo_bytes(2) is None
     print("  картинки от Claude: ок")
 
 

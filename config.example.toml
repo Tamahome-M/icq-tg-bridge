@@ -454,6 +454,8 @@ system = ""
 
 # В read-only Codex отвечает и ищет в сети, файлы не меняет.
 # workspace-write — может выполнять команды и сохранять картинки в workdir/out.
+# podman — Codex и личный Chromium работают в rootless-контейнере. Из каталогов
+# хоста им доступен только workdir. Сборка образа и вход описаны в README.
 # Вопросов о разрешении из CLI нет (approval never); действует выбранная песочница.
 sandbox = "read-only"
 search = true

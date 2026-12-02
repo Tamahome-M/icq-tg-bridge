@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bridge.assistant import ASSISTANT_PEER, Assistant, AssistantError
@@ -59,6 +60,18 @@ async def run_adapter():
     replies.append(result("Срок"))
     assert await bot.ask("Шесть") == "Срок" and "resume" not in calls[-1][0]
     assert 'web_search="disabled"' in CodexAssistant(search=False).argv(None)
+    with tempfile.TemporaryDirectory() as work:
+        isolated = CodexAssistant(workdir=work, sandbox="podman")
+        assert "/work/out" in isolated.system and work not in isolated.system
+        assert 'mcp_servers.browser.command="playwright-mcp"' in isolated.argv(None)
+        with patch("bridge.codex_podman.shutil.which", return_value=None), \
+                patch.object(isolated, "_communicate", side_effect=AssertionError("started host CLI")):
+            try:
+                await isolated.ask("проверка")
+            except AssistantError as error:
+                assert "rootless Podman" in str(error)
+            else:
+                raise AssertionError("missing container backend was ignored")
     try:
         CodexAssistant(sandbox="invalid")
     except ValueError:
@@ -198,8 +211,8 @@ async def run_bridge(directory):
     bridge.oscar.deliver, bridge.oscar.notify_typing = deliver, notify
     async def codex_run(argv, text): questions.append(("codex", text)); return result("Ответ Codex", "cx")
     async def claude_run(argv, text): questions.append(("claude", text)); return {"type":"result","result":"Ответ Claude","session_id":"cl"}
-    bridge.codex = CodexAssistant(run=codex_run)
-    bridge.assistant = Assistant(run=claude_run)
+    bridge.codex = CodexAssistant(workdir=cfg.codex_workdir, run=codex_run)
+    bridge.assistant = Assistant(workdir=cfg.assistant_workdir, run=claude_run)
     await bridge.refresh_roster()
     cx, cl = (bridge.storage.contact_by_peer(peer) for peer in (CODEX_PEER, ASSISTANT_PEER))
     assert cx and cl and cx.uin != cl.uin and cx.title == "Codex" and cx.kind == "bot"
@@ -230,8 +243,10 @@ async def run_bridge(directory):
     # Одинаковые номера картинок у двух ботов не пересекаются.
     for bot, color in ((bridge.codex,"red"),(bridge.assistant,"blue")):
         out = io.BytesIO(); Image.new("RGB",(5,5),color).save(out,format="PNG")
-        path = directory / (color + ".png"); path.write_bytes(out.getvalue())
-        bot._images[1] = str(path)
+        before = bot._image_files()
+        path = Path(bot.outdir) / (color + ".png")
+        path.write_bytes(out.getvalue())
+        bot._collect_images(before)
     one = await bridge.fetch_attachment(cx.uin,"photo:1")
     two = await bridge.fetch_attachment(cl.uin,"photo:1")
     assert one and two and one != two
@@ -259,6 +274,29 @@ async def run_bridge(directory):
     print("  bridge: separate contacts/sessions/images, typing, commands, roster, disabled bot and no Telegram routing OK")
 
 
+async def run_generated(directory):
+    thread = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+    generated = directory / "home" / ".codex" / "generated_images" / thread
+    generated.mkdir(parents=True)
+
+    async def model(argv, text):
+        if text in ("original", "edited"):
+            Image.new("RGB", (3, 3), "red").save(generated / (text + ".png"))
+        if text == "edited":
+            Image.new("RGB", (2, 2), "green").save(directory / "out" / "final.png")
+        return result("" if text == "original" else "Ответ", thread)
+
+    bot = CodexAssistant(workdir=str(directory), sandbox="podman", run=model)
+    assert await bot.ask("original") == "Готово."
+    [(number, name)] = bot.take_images()
+    assert name == "original.png" and bot.photo_bytes(number) == (generated / name).read_bytes()
+    await bot.ask("text")
+    assert not bot.take_images(), "a later answer repeated the previous generation"
+    await bot.ask("edited")
+    assert [name for _, name in bot.take_images()] == ["final.png"]
+    print("  generated images: native result, later text and edited copy OK")
+
+
 async def main():
     with tempfile.TemporaryDirectory(prefix="icq-codex-") as temp:
         directory = Path(temp)
@@ -269,6 +307,7 @@ async def main():
         assert cfg.codex_sandbox == "workspace-write" and not cfg.codex_search and cfg.codex_model == "chosen-model"
         assert not cfg.assistant_enabled and not Config().codex_enabled
         await run_adapter()
+        await run_generated(directory / "imagegen")
         await run_process(directory)
         await run_bridge(directory)
     if len(sys.argv)>1:

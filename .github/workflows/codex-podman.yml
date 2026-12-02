@@ -1,0 +1,37 @@
+name: Codex Podman browser
+
+on:
+  push:
+    paths:
+      - 'bridge/assistant.py'
+      - 'bridge/codex*.py'
+      - 'contrib/codex-podman/**'
+      - 'tests/test_codex_podman.py'
+      - '.github/workflows/codex-podman.yml'
+  pull_request:
+    paths:
+      - 'bridge/assistant.py'
+      - 'bridge/codex*.py'
+      - 'contrib/codex-podman/**'
+      - 'tests/test_codex_podman.py'
+      - '.github/workflows/codex-podman.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rootless Podman tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y podman uidmap passt
+      - name: Build image as the runner user
+        run: podman build -t localhost/telemotomax-codex:1 contrib/codex-podman
+      - name: Check isolated files, browser session and pictures
+        run: python3 tests/test_codex_podman.py --live
