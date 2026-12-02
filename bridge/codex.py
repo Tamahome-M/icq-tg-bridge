@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from .assistant import Assistant, AssistantError, IMAGES_PROMPT
-from .codex_podman import BROWSER_ARGS, PodmanSession
+from .codex_podman import BROWSER_ARGS, PODMAN, PodmanSession
 
 log = logging.getLogger("codex")
 CODEX_PEER = -999_999_999_999_998
@@ -127,15 +127,15 @@ class CodexAssistant(Assistant):
             if self.podman:
                 raise AssistantError("нужен rootless Podman под пользователем службы")
             raise AssistantError(f"программа {self.command!r} не найдена")
-        env = dict(os.environ)
+        env = self.podman.environment() if self.podman else dict(os.environ)
         env.setdefault("TERM", "dumb")
         started = time.monotonic()
         try:
             if self.podman:
                 container = await self.podman.start()
                 # A crashed bridge can leave podman exec's remote process alive.
-                argv = ["podman", "exec", "--interactive", container, "timeout", "--kill-after=3s",
-                        str(max(1, math.ceil(self.timeout))), *argv]
+                argv = [*PODMAN, "exec", "--interactive", container, "timeout", "--kill-after=3s",
+                        str(max(1, math.ceil(self.timeout)) + 5), *argv]
             returncode, out, err = await self._communicate(argv, text, env, cwd="/" if self.podman else None)
         except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
             if self.podman:

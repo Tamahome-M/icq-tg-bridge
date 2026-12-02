@@ -1,6 +1,13 @@
 name: Codex Podman browser
 
 on:
+  push:
+    paths:
+      - 'bridge/assistant.py'
+      - 'bridge/codex*.py'
+      - 'contrib/codex-podman/**'
+      - 'tests/test_codex_podman.py'
+      - '.github/workflows/codex-podman.yml'
   pull_request:
     paths:
       - 'bridge/assistant.py'
@@ -15,6 +22,7 @@ permissions:
 
 jobs:
   browser:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import pwd
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from .assistant import AssistantError
 
 IMAGE = "localhost/telemotomax-codex:1"
 LABEL = "org.telemotomax.codex-workspace"
+PODMAN = ("podman", "--remote=false")
 BROWSER_ARGS = ["--cdp-endpoint", "http://127.0.0.1:9222", "--output-dir", "/work/out"]
 log = logging.getLogger("codex")
 
@@ -32,6 +34,17 @@ class PodmanSession:
     def available(self):
         return os.geteuid() != 0 and shutil.which("podman") is not None
 
+    @staticmethod
+    def environment():
+        # OpenRC may keep root's HOME or runtime directory after dropping UID.
+        env = os.environ.copy()
+        if not env.get("HOME") or not os.access(env["HOME"], os.W_OK | os.X_OK):
+            env["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
+        runtime = env.get("XDG_RUNTIME_DIR")
+        if runtime and not os.access(runtime, os.W_OK | os.X_OK):
+            env.pop("XDG_RUNTIME_DIR")
+        return env
+
     def run_options(self):
         if not self.available:
             raise AssistantError("нужен rootless Podman под пользователем службы")
@@ -42,14 +55,15 @@ class PodmanSession:
             ["type=bind", "src=" + str(self.root), "dst=/work", "bind-nonrecursive"])
         return ["--pull=never", "--userns=keep-id", "--user", f"{os.getuid()}:{os.getgid()}",
                 "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
-                "--http-proxy=false", "--image-volume=ignore", "--network=pasta",
+                "--http-proxy=false", "--env-host=false", "--image-volume=ignore", "--network=pasta",
                 "--pid=private", "--ipc=private",
                 "--env=HOME=/work/home", "--env=CODEX_HOME=/work/home/.codex",
                 "--mount", mount.getvalue(), "--workdir=/work"]
 
     @staticmethod
     def _control(*args):
-        result = subprocess.run(["podman", *args], cwd="/", capture_output=True, text=True, timeout=30)
+        result = subprocess.run([*PODMAN, *args], cwd="/", env=PodmanSession.environment(),
+                                capture_output=True, text=True, timeout=30)
         if result.returncode:
             reason = result.stderr.strip().splitlines()
             raise AssistantError(reason[-1] if reason else f"podman {args[0]}: {result.returncode}")
@@ -57,7 +71,10 @@ class PodmanSession:
 
     def _start(self):
         options = self.run_options()
-        exists = subprocess.run(["podman", "container", "exists", self.name], cwd="/", timeout=15)
+        if not self.container and self._control("info", "--format", "{{.Host.Security.Rootless}}") != "true":
+            raise AssistantError("для Codex нужен локальный rootless Podman")
+        exists = subprocess.run([*PODMAN, "container", "exists", self.name], cwd="/",
+                                env=self.environment(), timeout=15)
         if exists.returncode not in (0, 1):
             raise AssistantError("не удалось открыть хранилище rootless Podman")
         if exists.returncode == 1:
@@ -97,8 +114,10 @@ class PodmanSession:
                 log.warning("не удалось остановить контейнер Codex: %s", exc)
 
     def login(self, command):
+        if not self.available:
+            raise AssistantError("нужен rootless Podman под пользователем службы")
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         container = self._start()
         flags = ["--interactive", "--tty"] if sys.stdin.isatty() else ["--interactive"]
-        return subprocess.run(["podman", "exec", *flags, container, command,
-                               "login", "--device-auth"], cwd="/").returncode
+        return subprocess.run([*PODMAN, "exec", *flags, container, command,
+                               "login", "--device-auth"], cwd="/", env=self.environment()).returncode
