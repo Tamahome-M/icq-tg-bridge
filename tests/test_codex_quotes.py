@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PIL import Image
 from telethon import types
 
+from bridge import policy
 from bridge.bridge import Bridge
 from bridge.codex import CODEX_PEER
 from bridge.codex_history import CodexHistory, FIRST_ID
@@ -227,6 +228,21 @@ class CodexQuotes(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.bridge.on_phone_quote(target, self.target, ref))
         self.assertEqual(ex.sent[-1], (PERSONAL, body))
 
+    async def test_132_can_quote_codex_without_a_live_sent_copy(self):
+        del self.bridge.reply
+        contact = self.bridge.storage.contact_by_uin(self.target)
+        await self.bridge.reply(contact, "Ответ для пересылки")
+        queued, = self.bridge.storage.peek_pending()
+        await self.session.deliver(self.target, queued[2], row_id=queued[0], wait_ack=True)
+        fields = incoming_tlvs(self.session.send_snac.await_args.args[2])
+        ref = fields.get(C.TLV_TMM_MESSAGE_REF)
+        self.assertEqual(ref, blocks.message_ref(int(self.bridge.storage.pending_message_id(queued[0]))))
+        data = pstr8(str(self.source).encode()) + pstr8(str(self.target).encode()) + ref
+        await self.session.on_quote(Snac(C.SSBI, C.SSBI_QUOTE, 0, 25, data))
+        self.session.send_snac.assert_awaited_with(C.SSBI, C.SSBI_QUOTE_ACK, b"\0", request_id=25)
+        self.assertTrue(self.tg.sent[-1][1].endswith("Ответ для пересылки"))
+        self.assertFalse(any(r[1] == self.source for r in self.bridge.storage.peek_pending()))
+
     async def test_photo_original_and_copied_question_after_restart(self):
         self.session.tmm_version = (1, 33)
         del self.bridge.reply
@@ -280,29 +296,78 @@ class CodexQuotes(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(hist.quote_content(ref))
         self.assertIsNone(hist.photo(children[1].msg_id))
 
-    async def test_desktop_forward_offline_and_sender_named_me(self):
+    async def test_desktop_forward_is_live_only(self):
         self.session.tmm_version = (1, 33)
         self.bridge.oscar.session = None
+        peer = -1000000001234
         event = NS(is_private=True, message=types.Message(id=401, peer_id=types.PeerChannel(1234), date=NOW,
             message="Переслано с компьютера", out=True, fwd_from=types.MessageFwdHeader(date=NOW)))
         await self.bridge.telegram._on_own_message(event)
+        self.assertEqual(self.bridge.storage.pending_count(), 0)
+        self.assertTrue(self.bridge.storage.message_processed(self.source, 401))
+
+        # Login, including a repeated event and an older desktop send delivered late.
+        self.bridge.oscar.session_arrived(self.session)
+        self.session.ready = True
+        self.session.ready_at = int(NOW.timestamp())
         await self.bridge.telegram._on_own_message(event)
-        self.bridge.storage.drop_read_inbox(-1000000001234, 401, by_id=True)
-        self.assertTrue(await self.bridge.on_telegram_message(-1000000001234, "Я", "Это другой человек", message_id=402))
-        self.bridge.oscar.session = self.session
+        self.assertFalse(await self.bridge.on_telegram_message(peer, "Я", "Запоздалое",
+                         self.session.ready_at - 1, message_id=400, outgoing=True))
+        self.assertEqual(self.bridge.oscar.sift_pending(), [])
+        async def source_history(peer_id, **options):
+            self.assertEqual(peer_id, peer)
+            yield event.message
+        self.tg.iter_messages = source_history
+        history, _ = await self.bridge.fetch_history(self.source, 1)
+        self.assertTrue(history[0][2])
+        self.assertEqual(history[0][4], 401)
+        self.assertIn("Переслано с компьютера", history[0][0])
+        event.message.id = 402
+        await self.bridge.telegram._on_own_message(event)
+        self.assertTrue(await self.bridge.on_telegram_message(peer, "Я", "Это другой человек", message_id=403))
         own, other = self.bridge.oscar.sift_pending()
         self.assertIn("Переслано с компьютера", own[2])
         self.assertTrue(own[-1])
         self.assertEqual((other[2], other[-1]), ("Я: Это другой человек", False))
         self.session.tmm_version = (1, 32)
-        legacy = self.bridge.oscar.sift_pending()[0]
-        self.assertEqual((legacy[2], legacy[-1]), ("Я: " + own[2], False))
+        self.assertEqual(self.bridge.oscar.sift_pending()[0][2], "Я: " + own[2])
+
+        # A lost ACK must not resurrect a live mirror. An explicit quote and unread
+        # incoming text must survive precisely the same disconnect and legacy login.
+        self.bridge.storage.mark_sent(own[0])
+        await self.bridge.oscar.deliver(self.source, "Цитата с телефона", forced=True, outgoing=True, message_id=404)
+        self.bridge.oscar.session_gone(self.session)
+        self.bridge.oscar.session_arrived(self.session)
+        self.assertEqual([r[2] for r in self.bridge.oscar.sift_pending()], [other[2], "Я: Цитата с телефона"])
+
+    async def test_mirror_during_reconnect_or_busy_is_not_replayed(self):
+        peer = -1000000001234
+        old = self.session
+        old.ready = True
+        self.bridge.oscar.session = old
+        replacement = Session(self.bridge.oscar, None, NS(get_extra_info=lambda _: ("127.0.0.1", 2)))
+        replacement.ready = True
+        async def reconnect(_):
+            self.bridge.oscar.session_gone(old)
+            self.bridge.oscar.session_arrived(replacement)
+        self.bridge.stop_typing = reconnect
+        self.assertFalse(await self.bridge.on_telegram_message(peer, "Я", "Старый сеанс", message_id=405, outgoing=True))
+        self.assertEqual(self.bridge.storage.pending_count(), 0)
+        self.bridge.stop_typing = AsyncMock()
+        self.bridge.mode = policy.BUSY
+        self.assertFalse(await self.bridge.on_telegram_message(peer, "Я", "Придержано", message_id=406, outgoing=True))
+        self.assertEqual(self.bridge.storage.held_count(), 1)
+        self.bridge.oscar.session_gone(replacement)
+        self.assertEqual(self.bridge.storage.held_count(), 0)
+        self.assertFalse(await self.bridge.on_telegram_message(peer, "Я", "Офлайн в занятом", message_id=407, outgoing=True))
+        self.assertEqual(self.bridge.storage.held_count(), 0)
 
     async def test_legacy_queue_verified_against_actual_telegram_direction(self):
         db = Path(self.bridge.cfg.db).with_name("upgrade.db")
         old = Storage(str(db))
         peer = -1000000001234
         uin = old.uin_for_peer(peer, kind="chat", title="Старый чат", group_name="Чаты")
+        old.queue(uin, "Я: прочитано", 10, message_id=19)
         old.queue(uin, "Я: своё", 10, message_id=20)
         old.queue(uin, "Я: чужое", 10, message_id=21)
         old.hold(uin, "Я: своё", int(NOW.timestamp()), 10, message_id=20)
@@ -318,10 +383,17 @@ class CodexQuotes(unittest.IsolatedAsyncioTestCase):
             types.Message(id=20, peer_id=types.PeerChannel(1234), date=NOW, message="своё", out=True),
             types.Message(id=21, peer_id=types.PeerChannel(1234), date=NOW, message="Я: чужое", out=False)])
         self.assertEqual(upgraded.storage.peek_pending(), [])
-        await upgraded._resolve_old_mirrors(True)
+        self.tg.get_messages.side_effect = TimeoutError()
+        await upgraded.on_inbox_read(peer, 19)
+        await upgraded._resolve_old_mirrors()
+        self.assertNotIn(19, upgraded._old_mirrors[peer])
+        self.assertEqual(upgraded.storage.peek_pending(), [])
+        self.tg.get_messages.side_effect = None
+        await upgraded._resolve_old_mirrors()
         rows = upgraded.storage.peek_pending(with_direction=True)
-        self.assertEqual([(r[2], r[-1]) for r in rows[:2]], [("своё", True), ("Я: чужое", False)])
-        self.tg.get_messages.assert_awaited_once()
+        self.assertEqual([(r[2], r[-1]) for r in rows], [("Я: чужое", False)])
+        self.assertEqual(upgraded.storage.held_count(), 0)
+        self.assertEqual(self.tg.get_messages.await_count, 2)
         self.assertFalse(upgraded.storage.legacy_mirrors())
 
     async def test_failure_and_cancel_clean_staged_photos(self):
