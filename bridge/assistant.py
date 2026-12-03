@@ -178,7 +178,7 @@ class Assistant:
         fresh, self._fresh = self._fresh, []
         return fresh
 
-    def photo_bytes(self, number: int) -> bytes | None:
+    def photo_bytes(self, number: int, *, maximum: int | None = None) -> bytes | None:
         stored = self._images.get(number)
         if not stored:
             return None
@@ -189,7 +189,11 @@ class Assistant:
                 with os.fdopen(fd, "rb") as source:
                     info = os.fstat(source.fileno())
                     if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                        return source.read()
+                        if maximum is None:
+                            return source.read()
+                        if info.st_size <= maximum:
+                            data = source.read(info.st_size + 1)
+                            return data if len(data) == info.st_size else None
         except OSError:
             pass
         return None

@@ -395,6 +395,14 @@ MessageRecord incoming(const Snac &s, std::string &ack, const std::string &e) {
         m.nativeId = t[0x9002];
     m.senderName = t[0x9004];
     m.silent = t[0x9005] == std::string(1, 1);
+    if (t[0x9006].size() == 4) {
+        uint32_t stamp = Reader(t[0x9006]).u32();
+        if (stamp) {
+            m.outgoing = true;
+            m.time = stamp;
+            m.delivery = 1;
+        }
+    }
     return m;
 }
 void history(const std::string &data, uint32_t who, std::vector<MessageRecord> &rows, bool &more) {

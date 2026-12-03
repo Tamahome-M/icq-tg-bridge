@@ -188,7 +188,7 @@ async def run_side() -> None:
     reads: list = []
 
     async def on_message(peer, sender, text, ts, topic, attach="", message_id=0, mention=False,
-                         source_ts=0):
+                         source_ts=0, outgoing=False):
         got.append((peer, sender, text, ts, topic))
         return True
 
@@ -339,7 +339,7 @@ async def run_bridge() -> None:
     queued: list = []
 
     async def deliver(uin, text, forced=False, url="", ts=0, attach="", mention=False,
-                      message_id=0, source_ts=0):
+                      message_id=0, source_ts=0, outgoing=False):
         queued.append((uin, text))
         return True
 

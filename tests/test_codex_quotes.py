@@ -15,12 +15,15 @@ from telethon import types
 
 from bridge.bridge import Bridge
 from bridge.codex import CODEX_PEER
+from bridge.codex_history import CodexHistory, FIRST_ID
+from bridge.db import Storage
 from bridge.config import Config
 from bridge.express.client import ExpressSide, chat_peer
 from bridge.max.client import MaxSide, to_peer
 from bridge.oscar import blocks, const as C
 from bridge.oscar.proto import Snac, pstr8
 from bridge.oscar.server import Session
+from tests.test_contact_names import incoming_tlvs
 from tests.test_cross_quote import BIG_ID, Maximum, NOW, Telegram
 from tests.test_express import BOSS, PERSONAL, raw_event
 from tests.test_quote_media import Express
@@ -110,7 +113,7 @@ class CodexQuotes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.bridge.on_phone_message(self.target, "Какого цвета?"), -1)
         await self.finish()
         self.assertEqual(self.turns[-1], ("Какого цвета?", [], True))
-        self.assertFalse(self.bridge.quote_supported(self.target))
+        self.assertTrue(self.bridge.quote_supported(self.target))
 
     async def test_telegram_album_and_old_client(self):
         first = telegram_photo(10, self.jpeg, "Раз", 55)
@@ -154,6 +157,7 @@ class CodexQuotes(unittest.IsolatedAsyncioTestCase):
         self.bot._run.side_effect = self.model
         ex = Express()
         self.bridge.express = ExpressSide(self.bridge.cfg, self.bridge.on_telegram_message, client=ex)
+        ex.on_message = self.bridge.express._on_new_message
         self.bridge.active["express"] = True
         await self.bridge.express.dialogs()
         source = self.contact(chat_peer(PERSONAL), "Личный")
@@ -169,6 +173,156 @@ class CodexQuotes(unittest.IsolatedAsyncioTestCase):
         ex.allowed = False
         self.assertTrue(await self.bridge.on_phone_quote(self.target, source, ref))
         ex.download.assert_awaited_once()
+
+    async def test_answer_has_live_and_history_reference_and_quotes_back_once(self):
+        self.session.tmm_version = (1, 33)
+        del self.bridge.reply  # use the actual answer, queue and wire path
+        question = await self.bridge.on_phone_message(self.target, "Что на фото?")
+        await self.finish()
+        rows, more = await self.bridge.fetch_history(self.target, 10)
+        self.assertEqual([(r[2], r[0].split(": ", 1)[1]) for r in rows],
+                         [(True, "Что на фото?"), (False, "Вижу.")])
+        self.assertFalse(more)
+        self.assertEqual(rows[0][4], question.message_id)
+        ref = rows[1][4]
+        self.assertGreater(ref, FIRST_ID)
+        self.assertTrue(self.session.quote_enabled(self.target))
+        answer, = self.bridge.storage.peek_pending()
+        await self.session.deliver(self.target, answer[2], row_id=answer[0], wait_ack=True)
+        fields = incoming_tlvs(self.session.send_snac.await_args.args[2])
+        self.assertEqual(fields.get(C.TLV_TMM_MESSAGE_REF), blocks.message_ref(ref))
+        self.assertIsNone(fields.get(C.TLV_TMM_OUTGOING))
+
+        payload = pstr8(str(self.source).encode()) + pstr8(str(self.target).encode()) + blocks.message_ref(ref)
+        request = Snac(C.SSBI, C.SSBI_QUOTE, 0, 93, payload)
+        await asyncio.gather(self.session.on_quote(request), self.session.on_quote(request))
+        self.session.send_snac.assert_awaited_with(C.SSBI, C.SSBI_QUOTE_ACK, b"\0", request_id=93)
+        body = "Цитировано из Codex, чат «Codex»:\nВижу."
+        self.assertEqual([m[1] for m in self.tg.sent], [body])
+        copy, = [r for r in self.bridge.storage.peek_pending(with_direction=True) if r[1] == self.source]
+        self.assertEqual((copy[2], copy[-1], self.bridge.storage.pending_message_id(copy[0])),
+                         (body, True, "1001"))
+        for wait_ack in (False, True):
+            await self.session.deliver(self.source, copy[2], wait_ack=wait_ack, row_id=copy[0], outgoing_at=copy[3])
+            fields = incoming_tlvs(self.session.send_snac.await_args.args[2])
+            self.assertEqual(int.from_bytes(fields.get(C.TLV_TMM_OUTGOING), "big"), copy[3])
+            self.assertEqual(fields.get(C.TLV_TMM_MESSAGE_REF), blocks.message_ref(1001))
+        self.assertTrue(await self.bridge.on_phone_quote(self.source, self.target, 1))
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertEqual(len(self.bridge.storage.peek_pending()), 2)
+
+        max_client = Maximum()
+        self.bridge.max = MaxSide(self.bridge.cfg, self.bridge.on_telegram_message, client=max_client)
+        self.bridge.active["max"] = True
+        self.bridge.active["telegram"] = False
+        target = self.contact(to_peer(-5678), "MAX")
+        self.assertFalse(await self.bridge.on_phone_quote(target, self.target, ref))
+        self.assertEqual(max_client.sent[-1]["message"]["text"], body)
+        ex = Express()
+        self.bridge.express = ExpressSide(self.bridge.cfg, self.bridge.on_telegram_message, client=ex)
+        ex.on_message = self.bridge.express._on_new_message
+        self.bridge.active["express"] = True
+        await self.bridge.express.dialogs()
+        target = self.contact(chat_peer(PERSONAL), "eXpress")
+        self.assertFalse(await self.bridge.on_phone_quote(target, self.target, ref))
+        self.assertEqual(ex.sent[-1], (PERSONAL, body))
+
+    async def test_photo_original_and_copied_question_after_restart(self):
+        self.session.tmm_version = (1, 33)
+        del self.bridge.reply
+        self.tg.message = telegram_photo(123, self.jpeg, "Первое фото")
+        async def draw(argv, prompt):
+            (Path(self.bot.outdir) / "result.png").write_bytes(self.png)
+            return await self.model(argv, prompt)
+        self.bot._run.side_effect = draw
+        self.assertFalse(await self.bridge.on_phone_quote(self.target, self.source, 123))
+        await self.finish()
+        question, answer, image = self.bridge.storage.peek_pending(with_direction=True)
+        self.assertEqual([r[-1] for r in (question, answer, image)], [True, False, False])
+        ref = int(self.bridge.storage.pending_message_id(image[0]))
+        self.assertEqual(image[6], "photo:" + str(ref))
+        (Path(self.bot.outdir) / "result.png").write_bytes(self.jpeg)
+        reopened = Storage(self.bridge.cfg.db)
+        self.addCleanup(reopened.close)
+        self.bridge.codex_history = CodexHistory(reopened, 100)
+        self.assertEqual(self.bridge.codex_history.photo(ref), self.png)
+        self.assertEqual(self.bridge.codex_history.photo(int(question[6][6:])), self.jpeg)
+        self.assertTrue(await self.bridge.fetch_attachment(self.target, image[6]))
+        sent = []
+        async def upload(peer, **kw):
+            sent.append((peer, Path(kw["file"]).read_bytes(), kw["caption"]))
+            return NS(id=778)
+        self.tg.send_file = upload
+        self.assertFalse(await self.bridge.on_phone_quote(self.source, self.target, ref))
+        self.assertEqual(sent[0][:2], (-1000000001234, self.png))
+        forwarded = self.bridge.storage.peek_pending(with_direction=True)[-1]
+        self.assertEqual((forwarded[1], forwarded[6], forwarded[-1]), (self.source, "photo:778", True))
+        self.assertEqual((await self.bridge.fetch_history(self.target, 1))[0][0][4], ref)
+
+    def test_bounded_sources_and_upgrade_of_pending_text(self):
+        store = self.bridge.storage
+        hist = CodexHistory(store, 1)
+        store.queue(self.target, "Ответ до обновления", 10, forced=True, ts=1700000000)
+        hist.adopt_pending_text(self.target)
+        row = store.peek_pending()[0]
+        ref = int(store.pending_message_id(row[0]))
+        self.assertEqual(hist.quote_content(ref).text, "Ответ до обновления")
+        self.assertEqual(hist.history(1)[0].when.timestamp(), 1700000000)
+        root, _ = hist.add(self.target, "Фото", True, [("1.jpg", self.jpeg), ("2.png", self.png)])
+        self.assertIsNotNone(hist.quote_content(ref))  # still pending
+        self.assertEqual(len(hist.quote_content(root).media), 2)
+        children = hist.history(2, group_photos=False)
+        self.assertEqual([m.text for m in children], ["Фото", "[фото]"])
+        self.assertEqual(hist.photo(children[1].msg_id), self.png)
+        store.drop_pending(row[0])
+        fresh, _ = hist.add(self.target, "Новый ответ", False)
+        self.assertGreater(fresh, children[1].msg_id)
+        self.assertIsNone(hist.quote_content(ref))
+        self.assertIsNone(hist.photo(children[1].msg_id))
+
+    async def test_desktop_forward_offline_and_sender_named_me(self):
+        self.session.tmm_version = (1, 33)
+        self.bridge.oscar.session = None
+        event = NS(is_private=True, message=types.Message(id=401, peer_id=types.PeerChannel(1234), date=NOW,
+            message="Переслано с компьютера", out=True, fwd_from=types.MessageFwdHeader(date=NOW)))
+        await self.bridge.telegram._on_own_message(event)
+        await self.bridge.telegram._on_own_message(event)
+        self.bridge.storage.drop_read_inbox(-1000000001234, 401, by_id=True)
+        self.assertTrue(await self.bridge.on_telegram_message(-1000000001234, "Я", "Это другой человек", message_id=402))
+        self.bridge.oscar.session = self.session
+        own, other = self.bridge.oscar.sift_pending()
+        self.assertIn("Переслано с компьютера", own[2])
+        self.assertTrue(own[-1])
+        self.assertEqual((other[2], other[-1]), ("Я: Это другой человек", False))
+        self.session.tmm_version = (1, 32)
+        legacy = self.bridge.oscar.sift_pending()[0]
+        self.assertEqual((legacy[2], legacy[-1]), ("Я: " + own[2], False))
+
+    async def test_legacy_queue_verified_against_actual_telegram_direction(self):
+        db = Path(self.bridge.cfg.db).with_name("upgrade.db")
+        old = Storage(str(db))
+        peer = -1000000001234
+        uin = old.uin_for_peer(peer, kind="chat", title="Старый чат", group_name="Чаты")
+        old.queue(uin, "Я: своё", 10, message_id=20)
+        old.queue(uin, "Я: чужое", 10, message_id=21)
+        old.hold(uin, "Я: своё", int(NOW.timestamp()), 10, message_id=20)
+        for table in ("pending", "held"):
+            old.conn.execute(f"ALTER TABLE {table} DROP COLUMN outgoing")
+        old.close()
+        self.bridge.cfg.db = str(db)
+        upgraded = Bridge(self.bridge.cfg)
+        self.addCleanup(upgraded.storage.close)
+        upgraded.telegram.client.session.close()
+        upgraded.telegram.client = self.tg
+        self.tg.get_messages = AsyncMock(return_value=[
+            types.Message(id=20, peer_id=types.PeerChannel(1234), date=NOW, message="своё", out=True),
+            types.Message(id=21, peer_id=types.PeerChannel(1234), date=NOW, message="Я: чужое", out=False)])
+        self.assertEqual(upgraded.storage.peek_pending(), [])
+        await upgraded._resolve_old_mirrors(True)
+        rows = upgraded.storage.peek_pending(with_direction=True)
+        self.assertEqual([(r[2], r[-1]) for r in rows[:2]], [("своё", True), ("Я: чужое", False)])
+        self.tg.get_messages.assert_awaited_once()
+        self.assertFalse(upgraded.storage.legacy_mirrors())
 
     async def test_failure_and_cancel_clean_staged_photos(self):
         first = telegram_photo(1, self.jpeg, group=1)

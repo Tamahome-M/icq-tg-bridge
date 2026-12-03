@@ -381,6 +381,11 @@ class TelegramSide:
         except Exception:
             log.debug("не удалось передать «печатает» в чат %s", peer_id)
 
+    async def outgoing_ids(self, peer: int, ids: list[int]) -> set[int]:
+        messages = await self.client.get_messages(peer, ids=ids)
+        return {msg.id for msg in messages if isinstance(msg, types.Message) and msg.out
+                and utils.get_peer_id(msg.peer_id) == peer}
+
     async def _on_own_message(self, event) -> None:
         """Своё сообщение с другого устройства: показываем как «Я: …».
 
@@ -514,7 +519,7 @@ class TelegramSide:
         shown = await self.on_message(utils.get_peer_id(first.peer_id), sender, text,
                                       int(last.date.timestamp()), await self._topic_in(event),
                                       attach=attach, message_id=getattr(last, "id", 0),
-                                      mention=not outgoing and any(self.mentions_me(m) for m in post))
+                                      mention=not outgoing and any(self.mentions_me(m) for m in post), outgoing=outgoing)
         if (not outgoing and self.cfg.mark_read and shown
                 and (self.phone_online is None or self.phone_online())):
             await last.mark_read()
@@ -592,7 +597,7 @@ class TelegramSide:
             else:
                 who = await self._sender_name(msg, names)
             items.append(HistoryItem(msg.date, who, text, msg.id, media_kind(msg),
-                                     attach=attach if len(post) > 1 else ""))
+                                     attach=attach if len(post) > 1 else "", outgoing=bool(msg.out)))
         items.reverse()
         return items
 
@@ -1135,10 +1140,18 @@ class TelegramSide:
         source = await self.client.get_input_entity(source_peer)
         request = functions.messages.ForwardMessagesRequest(
             from_peer=source, id=[message_id], to_peer=peer, top_msg_id=reply_target(topic_id))
-        result = await self.client(request)
+        self._sending[peer_id] = self._sending.get(peer_id, 0) + 1
+        try:
+            result = await self.client(request)
+        finally:
+            self._sending[peer_id] -= 1
         messages = self.client._get_response_message(request, result, peer)
         message = messages[0] if isinstance(messages, list) and messages else messages
-        return getattr(message, "id", None)
+        mid = getattr(message, "id", None)
+        if not mid:
+            return None
+        self._own_ids[(peer_id, mid)] = time.time()
+        return SentMessage(mid, mid, describe_message(message), media_kind(message))
 
     async def title_for(self, peer_id: int) -> tuple[str, str]:
         """Название и тип чата — нужны, когда сообщение пришло из нового чата."""

@@ -1533,12 +1533,7 @@ public class JimmUI implements CommandListener, VirtualListCommands
 		try
 		{
 			ChatHistory.addMyMessage(textMessReceiver, text, plainMsg.getNewDate(),
-					textMessReceiver.getStringValue(ContactItem.CONTACTITEM_NAME), sendMsgAct.getMessId());
-			//#sijapp cond.if modules_HISTORY is "true" #
-			if (Options.getBoolean(Options.OPTION_HISTORY))
-				HistoryStorage.addText(textMessReceiver.getStringValue(ContactItem.CONTACTITEM_UIN),
-						text, (byte) 1, ResourceBundle.getString("me"), plainMsg.getNewDate());
-			//#sijapp cond.end#
+					textMessReceiver.getStringValue(ContactItem.CONTACTITEM_NAME), sendMsgAct.getMessId(), null);
 		} catch (OutOfMemoryError e) { System.gc(); }
 		return true;
 	}

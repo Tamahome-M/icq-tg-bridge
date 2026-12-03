@@ -129,7 +129,7 @@ Window::Window(const std::string &dir)
     selectScope();
     home();
     applySettings();
-    note("TeleMotoMax Native " TMM_NATIVE_VERSION "; OSCAR/TMM 1.32");
+    note("TeleMotoMax Native " TMM_NATIVE_VERSION "; OSCAR/TMM 1.33");
     if (settingFlag(settings_, "auto_connect"))
         connectClient();
     else if (settingFlag(settings_, "startup_dns") && validateNetworkSettings(settings_, error)) {

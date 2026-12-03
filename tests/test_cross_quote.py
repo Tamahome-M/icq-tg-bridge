@@ -43,7 +43,7 @@ class Telegram:
     async def __call__(self, request):
         self.forwards.append(request)
         return object()
-    def _get_response_message(self, request, result, peer): return [NS(id=456)]
+    def _get_response_message(self, request, result, peer): return [NS(id=456, action=None, media=None, message=TEXT)]
 
 
 class Maximum:

@@ -153,6 +153,11 @@ async def scenario(executable, folder, encryption, md5):
         await server.deliver(who, 'Входящее 😀')
         incoming = await phone.wait(lambda e: e.get('type') == 3 and e.get('messages') and not e['messages'][0]['out'])
         assert incoming['messages'][0]['text'] == 'Входящее 😀', incoming
+        await server.deliver(who, 'С компьютера', ts=offline_ts, outgoing=True, message_id=782, attach='photo:12')
+        copied = await phone.wait(lambda e: e.get('type') == 3 and e.get('messages') and e['messages'][0]['out'])
+        own = copied['messages'][0]
+        assert (own['text'], own['time'], own['kind'], own['ref']) == (
+            'С компьютера', offline_ts, 1, (782).to_bytes(8, 'big').hex()), own
         for request_id, offset in ((201, 0), (202, 20)):
             await phone.command(34, request_id, offset=offset, limit=20, flag=(offset == 0))
             page = await phone.response(request_id, 14)

@@ -61,6 +61,17 @@ public final class ClientContactNamesTest {
         check(Arrays.equals(media.getMessageRef(),new byte[]{0,0,0,0,0,0,0,123}),"message reference lost beside sender name");
         Message link=receive("live-express");named(EXPRESS,"eXpress: Команда");
         check(link instanceof UrlMessage && ((UrlMessage)link).getUrl().equals("https://example.org/video") && wire.sends==2,"browser URL or ACK lost");
+        for(String label:new String[]{"copy-c1","copy-c2"}){
+            reset();Message own=receive(label);
+            check(own.isOutgoingCopy() && own.getNewDate()==Util.gmtTimeToLocalTime(1700000000L),"lost original outgoing date");
+            check(!contact(TG).isContainingUnreadMessages(),"own copy marked unread");
+            ChatTextList chat=ChatHistory.getChatHistoryAt(String.valueOf(TG));
+            check(chat.messageCount()==1,"own copy missing from chat");
+            chat.activate();
+            MessData md=(MessData)chat.getMessData().elementAt(0);
+            check(!md.getIncoming() && Arrays.equals(md.messageRef,own.getMessageRef()),"outgoing quote reference lost");
+            if(label.equals("copy-c2"))check(md.attach!=null && wire.sends==1,"outgoing photo or ACK lost");
+        }
         reset();Message album=receive("album");
         check(album.getAttachKind()==1 && album.getAttachToken().length==48 && wire.sends==1,
               "album must remain one acknowledged photo post with all three tokens");

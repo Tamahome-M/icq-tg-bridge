@@ -40,6 +40,9 @@ async def fixtures(directory):
     await live("truncated", outside[0], "текст с неполным именем")
     packet = rows[-1][2]
     rows[-1] = ("truncated", 0, packet[:-len(name)] + struct.pack(">HH", C.TLV_TMM_SENDER_NAME, 100) + b"short")
+    session.tmm_version = (1, 33)
+    await live("copy-c1", outside[0], "Отправил с компьютера", outgoing_at=1700000000, message_id=123)
+    await live("copy-c2", outside[0], "Цитата с фото", True, outgoing_at=1700000000, message_id=124, attach="photo:42")
     session.tmm_version = (1, 32)
     await live("album", outside[0], "[фото: 3] Альбом", True, attach="album:11,12,13")
     session.tmm_version = (1, 19)

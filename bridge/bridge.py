@@ -6,6 +6,7 @@ import asyncio
 from contextlib import ExitStack
 import logging
 import os
+import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from telethon import errors
 from . import avatars as avatar_lib
 from .assistant import ASSISTANT_PEER, Assistant, AssistantError
 from .codex import CODEX_PEER, CodexAssistant
+from .codex_history import CodexHistory
 from . import emoji, history, policy
 from .access import AccessControl
 from . import photos
@@ -31,7 +33,7 @@ from .oscar import const as C
 from .oscar.server import OscarServer
 from .tg.client import GENERAL_TOPIC, KIND_TITLES, TelegramSide
 from .max.client import MaxSide, is_max_peer
-from .express.client import ExpressSide, is_express_peer
+from .express.client import ExpressSide, is_express_peer, message_number
 
 log = logging.getLogger("bridge")
 BOT_PEERS = (ASSISTANT_PEER, CODEX_PEER)
@@ -115,6 +117,10 @@ class Bridge:
             and self.storage.get_meta("network_on:express",
                                       self.storage.get_meta("express_on", "1")) == "1",
         }
+        self._old_mirrors = self.storage.legacy_mirrors()
+        for peer in list(self._old_mirrors):
+            if self._network_key(peer) != "telegram" or peer in BOT_PEERS or not self.active["telegram"]:
+                self.storage.resolve_legacy_mirrors(peer, self._old_mirrors.pop(peer), set())
         self._switches = {name: asyncio.Lock() for name in self.active}
         self._roster_lock = asyncio.Lock()
         self._network_tasks: dict[str, asyncio.Task] = {}
@@ -143,7 +149,12 @@ class Bridge:
         self.videos: VideoStore | None = None
         self.assistant: Assistant | None = None
         self.codex: CodexAssistant | None = None
+        self.codex_history = None
         if cfg.codex_enabled:
+            self.codex_history = CodexHistory(self.storage, cfg.history_limit)
+            known = self.storage.contact_by_peer(CODEX_PEER)
+            if known:
+                self.codex_history.adopt_pending_text(known.uin)
             os.makedirs(cfg.codex_workdir, mode=0o700, exist_ok=True)
             self.codex = CodexAssistant(
                 cfg.codex_command, cfg.codex_workdir, cfg.codex_model,
@@ -471,11 +482,16 @@ class Bridge:
         self.storage.raise_contact(uin)
         self._reload_roster()
         await self.refresh_shown_statuses()
-        got = await self.fetch_history(uin, 1)
-        rows = got[0] if got else []
-        if rows:
-            text, attach, _, _, reference = rows[0]
-            await self.oscar.deliver(uin, text, forced=True, attach=attach, source_message_id=reference)
+        items, _ = await self._history_page(contact, 1, 0)
+        if items:
+            item = items[0]
+            mine = item.outgoing and getattr(self.oscar.session, "outgoing_copies", False)
+            text = item.text if mine else self._history_line(item)
+            if self.cfg.emoji_to_text:
+                text = emoji.to_text(text)
+            await self.oscar.deliver(uin, text, forced=True, attach=item.attachment,
+                                     ts=int(item.when.timestamp()), outgoing=mine,
+                                     source_message_id=item.source_id or item.msg_id)
         else:
             await self.reply(contact, "— чат открыт, сообщений пока не было —")
         log.info("чат «%s» открыт с телефона", contact.title)
@@ -602,7 +618,7 @@ class Bridge:
         не отдаём. Мьют проверяется с учётом списка тихой доставки клиента;
         если телефон ещё не подключён, окончательная проверка будет при входе.
         """
-        rows = self.storage.take_held(with_source=True)
+        rows = self.storage.take_held(with_source=True, with_direction=True)
         if not rows:
             return
         if not policy.releases(self.mode):
@@ -612,14 +628,14 @@ class Bridge:
 
         cutoff = time.time() - self.cfg.busy_hold_minutes * 60
         delivered = 0
-        for uin, text, ts, message_id, attach, source_ts in rows:
+        for uin, text, ts, message_id, attach, source_ts, outgoing in rows:
             if ts < cutoff:
                 continue
             contact = self.storage.contact_by_uin(uin)
             if contact is not None and not self._allows_contact(contact, defer_offline=True):
                 continue
             if await self.oscar.deliver(uin, text, ts=ts, source_message_id=message_id,
-                                        attach=attach, source_ts=source_ts):
+                                        attach=attach, source_ts=source_ts, outgoing=outgoing):
                 delivered += 1
         log.info("после «занят» доставлено %d из %d придержанных (свежее %d минут)",
                  delivered, len(rows), self.cfg.busy_hold_minutes)
@@ -696,7 +712,9 @@ class Bridge:
         kind, _, ident = attach.partition(":")
         if contact is None or kind not in ("photo", "video") or not ident.isdigit():
             return None
-        if contact.peer_id in BOT_PEERS:
+        if contact.peer_id == CODEX_PEER and self.codex_history is not None:
+            raw = self.codex_history.photo(int(ident))
+        elif contact.peer_id in BOT_PEERS:
             bot = self.bot_for(contact.peer_id)
             raw = bot.photo_bytes(int(ident)) if bot else None
         else:
@@ -1003,36 +1021,16 @@ class Bridge:
         Telegram это номер, у MAX — время, и общего у них нет.
         """
         contact = self.storage.contact_by_uin(uin)
-        if contact is None or contact.peer_id in BOT_PEERS:
+        if contact is None or contact.peer_id == ASSISTANT_PEER or (contact.peer_id == CODEX_PEER and not self.codex_history):
             return None
-        unavailable = self.network_error(contact.peer_id)
-        if unavailable:
-            raise ConnectionError(unavailable)
-        count = min(count or 20, self.cfg.history_limit)
-        cap = max(self.cfg.history_limit, self.tmm("history_max"))
-        # На одно сообщение больше, чем нужно: по нему и видно, осталось ли
-        # что листать дальше.
-        want = min(offset + count + 1, cap)
-        side = self.side_for(contact.peer_id)
-        options = {}
-        session = self.oscar.session
-        if side is self.telegram and session and not getattr(session, "photo_albums", True):
-            options["group_photos"] = False  # this phone counts individual photos in its offset
-        items = await side.history(contact.peer_id, want, None, cap, contact.topic_id, **options)
-        # items идут от старых к новым: нужное окно — то, что старее уже
-        # показанных, и не длиннее пачки.
-        end = max(0, len(items) - offset)
-        start = max(0, end - count)
-        more = start > 0
-        items = items[start:end]
+        items, more = await self._history_page(contact, count, offset)
         out: list[tuple[str, str, bool, int, int]] = []
         for i in items:
-            line = f"[{i.when.astimezone():%d.%m %H:%M}] {i.who}: {i.text}"
+            line = self._history_line(i)
             if self.cfg.emoji_to_text:
                 line = emoji.to_text(line)
-            has_picture = i.kind in ("photo", "video", "voice", "file") and i.msg_id
             thread_uin = await self._thread_uin(contact, i.thread) if i.thread else 0
-            out.append((line, i.attach or (f"{i.kind}:{i.msg_id}" if has_picture else ""), i.who == "Я",
+            out.append((line, i.attachment, i.outgoing,
                         thread_uin, self.storage.quote_reference(uin, i.source_id or i.msg_id)
                         if self.quote_supported(uin) else 0))
         log.info("история «%s» для TeleMotoMax: %d сообщений%s, с фото %d%s",
@@ -1040,6 +1038,38 @@ class Bridge:
                  f" (пропущено свежих {offset})" if offset else "",
                  sum(1 for row in out if row[1]), ", есть ещё" if more else "")
         return out, more
+
+    @staticmethod
+    def _history_line(item: history.HistoryItem) -> str:
+        return f"[{item.when.astimezone():%d.%m %H:%M}] {item.who}: {item.text}"
+
+    async def _history_page(self, contact: Contact, count: int, offset: int):
+        if contact.peer_id == ASSISTANT_PEER:
+            return [], False
+        unavailable = "" if contact.peer_id == CODEX_PEER else self.network_error(contact.peer_id)
+        if unavailable:
+            raise ConnectionError(unavailable)
+        count = min(count or 20, self.cfg.history_limit)
+        cap = max(self.cfg.history_limit, self.tmm("history_max"))
+        # На одно сообщение больше, чем нужно: по нему и видно, осталось ли
+        # что листать дальше.
+        want = min(offset + count + 1, cap)
+        if contact.peer_id == CODEX_PEER:
+            grouped = getattr(self.oscar.session, "photo_albums", True)
+            items = self.codex_history.history(want, grouped) if self.codex_history else []
+        else:
+            side = self.side_for(contact.peer_id)
+            options = {}
+            session = self.oscar.session
+            if side is self.telegram and session and not getattr(session, "photo_albums", True):
+                options["group_photos"] = False  # this phone counts individual photos in its offset
+            items = await side.history(contact.peer_id, want, None, cap, contact.topic_id, **options)
+        # items идут от старых к новым: нужное окно — то, что старее уже
+        # показанных, и не длиннее пачки.
+        end = max(0, len(items) - offset)
+        start = max(0, end - count)
+        more = start > 0
+        return items[start:end], more
 
     async def _thread_uin(self, contact: Contact, topic_id: int) -> int:
         """UIN обсуждения под сообщением чата — телефон откроет его историю.
@@ -1213,7 +1243,7 @@ class Bridge:
     async def on_telegram_message(self, peer_id: int, sender: str, text: str,
                                   ts: int = 0, topic_id: int = 0, attach: str = "",
                                   mention: bool = False, always: bool = False,
-                                  message_id: int | str = 0, source_ts: int = 0) -> bool:
+                                  message_id: int | str = 0, source_ts: int = 0, outgoing: bool = False) -> bool:
         """Возвращает True, если сообщение ушло телефону (или встало в очередь).
 
         По этому Telegram-сторона решает, помечать ли его прочитанным:
@@ -1252,7 +1282,7 @@ class Bridge:
             uin = contact.uin
         # Статус в Jimm решает, что доставлять, а что оставить в Telegram.
         contact = self.storage.contact_by_uin(uin)
-        if sender:
+        if sender and not outgoing:
             text = f"{sender}: {text}"
         if self.cfg.emoji_to_text:
             text = emoji.to_text(text)
@@ -1282,7 +1312,7 @@ class Bridge:
             level = logging.INFO if self.cfg.log_filtered else logging.DEBUG
             if policy.holds(self.mode):
                 self.storage.hold(uin, text, ts or int(time.time()),
-                                  self.cfg.offline_queue_per_chat, message_id, attach, source_ts)
+                                  self.cfg.offline_queue_per_chat, message_id, attach, source_ts, outgoing)
                 log.log(level, "из %s: %s — придержано до смены статуса (%s)", net, name, why)
             else:
                 log.log(level, "из %s: %s — не доставляю (%s)", net, name, why)
@@ -1291,7 +1321,7 @@ class Bridge:
                 self.storage.note_delivered(peer_id, ts, topic_id, message_id)
             return False
         accepted = await self.oscar.deliver(uin, text, forced=always, ts=ts, attach=attach,
-                                           mention=mention, message_id=message_id, source_ts=source_ts)
+                                           mention=mention, message_id=message_id, source_ts=source_ts, outgoing=outgoing)
         if accepted:
             log.log(logging.DEBUG if deferred_mute else logging.INFO,
                     "из %s: %s → в очередь телефону, %d симв.%s%s", net, name, len(text),
@@ -1491,56 +1521,86 @@ class Bridge:
     def quote_supported(self, uin: int) -> bool:
         """Whether this contact has upstream message IDs the phone can quote."""
         contact = self.storage.contact_by_uin(uin)
-        return bool(contact and contact.peer_id not in BOT_PEERS)
+        return bool(contact and contact.peer_id != ASSISTANT_PEER
+                    and (contact.peer_id != CODEX_PEER or self.codex_history is not None))
 
     async def on_phone_quote(self, target_uin: int, source_uin: int, message_id: int) -> str:
         target = self.storage.contact_by_uin(target_uin)
         source = self.storage.contact_by_uin(source_uin)
-        if not target or not source or source.peer_id in BOT_PEERS or target.peer_id == ASSISTANT_PEER:
+        if not target or not source or ASSISTANT_PEER in (source.peer_id, target.peer_id):
             return "Цитирование недоступно в этом чате."
         to_codex = target.peer_id == CODEX_PEER
-        if to_codex and self.codex is None:
+        from_codex = source.peer_id == CODEX_PEER
+        if (to_codex or from_codex) and self.codex is None:
             return "Контакт Codex выключен в настройках моста."
-        source_network = self._network_key(source.peer_id)
+        source_network = "codex" if from_codex else self._network_key(source.peer_id)
         target_network = "codex" if to_codex else self._network_key(target.peer_id)
         source_side = getattr(self, source_network)
         target_side = getattr(self, target_network)
-        if (source_side is None or not self.active.get(source_network)
-                or (not to_codex and (target_side is None or not self.active.get(target_network)))):
+        if source_side is None or target_side is None:
             return "Сеть выключена. Включите её в настройках."
-        unavailable = self.network_error(source.peer_id)
+        unavailable = "" if from_codex else self.network_error(source.peer_id)
         if not unavailable and not to_codex:
             unavailable = self.network_error(target.peer_id)
         if unavailable:
             return unavailable
+        show_copy = getattr(self.oscar.session, "outgoing_copies", False)
+        network_name = "Codex" if from_codex else NET_TITLES[source_network]
+        header = f"Цитировано из {network_name}, чат «{source.title}»:\n"
+
+        async def record_sent(sent, text, kind=""):
+            if not show_copy or not sent:
+                return
+            ident = getattr(sent, "message_id", sent)
+            number = message_number(ident) if target_network == "express" else ident
+            attach = f"{kind}:{number}" if kind in ("photo", "video", "voice", "file") else ""
+            try:
+                await self.oscar.deliver(target.uin, text, forced=True, message_id=ident, attach=attach, outgoing=True)
+            except sqlite3.Error:
+                # The upstream has accepted the message; a retry would send it twice.
+                log.exception("цитата отправлена в «%s», копию не удалось записать в очередь", target.title)
+
         try:
             if source_network == "express":
                 message_id = self.storage.quote_source(source_uin, message_id)
                 if not message_id:
                     return "Ссылка на сообщение устарела. Обновите историю исходного чата."
-            if source_network == target_network:
+            if source_network == target_network and not to_codex:
                 if source_network == "express":
                     sent = await source_side.quote(target.peer_id, source.peer_id, message_id,
                                                    target.topic_id, source.topic_id)
                 else:
                     sent = await source_side.quote(target.peer_id, source.peer_id, message_id, target.topic_id)
+                await record_sent(sent, header + (getattr(sent, "text", "") or "[пересланное сообщение]"),
+                                  getattr(sent, "kind", ""))
             else:
                 options = {}
                 if to_codex and source_network == "telegram":
                     options["group_photos"] = getattr(self.oscar.session, "photo_albums", False)
-                content = await source_side.quote_content(source.peer_id, message_id, source.topic_id, **options)
+                content = (self.codex_history.quote_content(message_id) if from_codex else
+                           await source_side.quote_content(source.peer_id, message_id, source.topic_id, **options))
                 if content is None or not (content.text or content.media):
                     return "Исходное сообщение недоступно: оно удалено или пересылка запрещена."
                 if to_codex and any(m.kind not in ("photo", "file") for m in content.media):
                     return "В Codex можно цитировать текст и фотографии. В сообщении есть другое вложение."
-                network_name = NET_TITLES[source_network]
-                header = f"Цитировано из {network_name}, чат «{source.title}»:\n"
                 sent = None
                 with tempfile.TemporaryDirectory(prefix="bridge-quote-") as folder:
                     files = await content.download(folder, self.cfg.render_source_max_mb * 1024 * 1024)
                     if to_codex:
                         with ExitStack() as inputs:
                             images = await self.codex.stage_quote_images([path for _, path, _ in files], inputs)
+                            limit = history.MAX_ALBUM_PHOTOS
+                            for start in range(0, max(len(files), 1), limit):
+                                group = files[start:start + limit]
+                                body = header + (content.text if start == 0 else "")
+                                if group:
+                                    label = "[фото]" if len(group) == 1 else f"[фото: {len(group)}]"
+                                    body = body.rstrip() + "\n" + label
+                                pictures = ((name, Path(path).read_bytes()) for _, path, name in group)
+                                mid, attach = self.codex_history.add(target.uin, body, True, pictures)
+                                if show_copy:
+                                    await self.oscar.deliver(target.uin, body, forced=True, attach=attach,
+                                                             message_id=mid, outgoing=True)
                             task = self._start_assistant(target, header + content.text, quote_images=images)
                             # A queued turn can be cancelled even before its coroutine starts.
                             owned = inputs.pop_all()
@@ -1555,11 +1615,14 @@ class Bridge:
                             caption if index == 0 else header, target.topic_id)
                         if not sent:
                             raise QuoteError("Не удалось отправить вложение цитаты.")
+                        await record_sent(sent, (caption if index == 0 else header).rstrip() +
+                                          "\n[" + name + "]", media.kind)
                     if content.text and not in_caption:
                         for part in text_parts(content.text, header):
                             sent = await target_side.send(target.peer_id, part, target.topic_id, plain=True)
                             if not sent:
                                 raise QuoteError("Не удалось отправить текст цитаты.")
+                            await record_sent(sent, part)
             if not sent:
                 return "Сообщение не удалось процитировать. Возможно, оно удалено или пересылка запрещена."
             log.info("цитирование %s из %s в %s: %s → %s", message_id, source.title, target.title,
@@ -1583,8 +1646,12 @@ class Bridge:
         if contact.peer_id in BOT_PEERS:
             # Галочку телефону — сразу, ответ придёт отдельным сообщением,
             # когда бот закончит думать.
+            receipt = -1
+            if contact.peer_id == CODEX_PEER and self.codex_history:
+                mid, _ = self.codex_history.add(contact.uin, text, True)
+                receipt = history.SentMessage(-1, mid)
             self._start_assistant(contact, text)
-            return -1
+            return receipt
 
         command = history.parse(text)
         if command is not None:
@@ -1652,19 +1719,29 @@ class Bridge:
             log.warning("%s не ответил: %s: %s", name, type(exc).__name__, str(exc)[:200])
             await self.reply(contact, f"{name} не ответил: {type(exc).__name__}")
             return
+        else:
+            log.info("ответ %s: %d симв.", name, len(answer))
+            log.debug("ответ %s: %s", name, answer[:300])
+            if contact.peer_id == CODEX_PEER:
+                await self.reply(contact, answer)
+            else:
+                await self.reply(contact, emoji.to_text(answer) if self.cfg.emoji_to_text else answer)
+            # Картинки, которые бот сохранил, — следом, фотографиями: телефон
+            # попросит каждую по токену, и мост ужмёт её под экран.
+            for number, filename in reply_images:
+                log.info("%s прислал картинку %s (№%d)", name, filename, number)
+                body = f"[фото] {os.path.splitext(filename)[0]}"
+                if contact.peer_id == CODEX_PEER:
+                    data = bot.photo_bytes(number, maximum=self.cfg.render_source_max_mb * 1024 * 1024)
+                    if data:
+                        mid, attach = self.codex_history.add(contact.uin, body, False, [(filename, data)])
+                        await self.oscar.deliver(contact.uin, body, forced=True, attach=attach, message_id=mid)
+                    else:
+                        await self.reply(contact, body + " — файл недоступен или превышает лимит вложений.")
+                else:
+                    await self.oscar.deliver(contact.uin, body, forced=True, attach=f"photo:{number}")
         finally:
             await self.oscar.notify_typing(contact.uin, False)
-        if self.cfg.emoji_to_text:
-            answer = emoji.to_text(answer)
-        log.info("ответ %s: %d симв.", name, len(answer))
-        log.debug("ответ %s: %s", name, answer[:300])
-        await self.reply(contact, answer)
-        # Картинки, которые бот сохранил, — следом, фотографиями: телефон
-        # попросит каждую по токену, и мост ужмёт её под экран.
-        for number, filename in reply_images:
-            log.info("%s прислал картинку %s (№%d)", name, filename, number)
-            await self.oscar.deliver(contact.uin, f"[фото] {os.path.splitext(filename)[0]}",
-                                     forced=True, attach=f"photo:{number}")
 
     async def catch_up(self, network: str | None = None) -> None:
         """Догружает в очередь то, что пришло, пока мост не работал.
@@ -1917,6 +1994,11 @@ class Bridge:
         отдельной строкой и даёт открыть её браузером телефона.
         """
         log.debug("ответ телефону в чат «%s»: %s", contact.title, text[:300])
+        if contact.peer_id == CODEX_PEER and self.codex_history:
+            mid, _ = self.codex_history.add(contact.uin, text, False)
+            await self.oscar.deliver(contact.uin, emoji.to_text(text) if self.cfg.emoji_to_text else text,
+                                     forced=True, url=url, message_id=mid)
+            return
         await self.oscar.deliver(contact.uin, text, forced=True, url=url)
 
     # --- запуск ---------------------------------------------------------
@@ -1996,14 +2078,34 @@ class Bridge:
                 if catch_up is not None:
                     catch_up.cancel()
                     await asyncio.gather(catch_up, return_exceptions=True)
+                if name == "telegram" and self._old_mirrors and not self._stopping:
+                    await self._resolve_old_mirrors(False)
                 # Не оставляем браузер с заблокированным профилем или старый
                 # клиент/задачи MAX после неудачной попытки запуска.
                 await self._stop_network(name, side)
             if not self._stopping and self.active[name]:
                 await asyncio.sleep(minutes * 60)
 
+    async def _resolve_old_mirrors(self, connected: bool) -> None:
+        for peer, ids in list(self._old_mirrors.items()):
+            for start in range(0, len(ids), 100):
+                batch = ids[start:start+100]
+                own = set()
+                if connected:
+                    try:
+                        own = await asyncio.wait_for(self.telegram.outgoing_ids(peer, batch), timeout=8)
+                    except Exception as exc:
+                        log.debug("не удалось уточнить направление старой очереди Telegram: %s", type(exc).__name__)
+                self.storage.resolve_legacy_mirrors(peer, batch, own)
+                self.oscar.wake_sender()
+            del self._old_mirrors[peer]
+        if policy.releases(self.mode):
+            await self.release_held()
+
     async def _catch_up_network(self, name: str) -> None:
         try:
+            if name == "telegram" and self._old_mirrors:
+                await self._resolve_old_mirrors(True)
             await self.catch_up(name)
         except Exception:
             log.exception("%s: не удалось догрузить пропущенное", NET_TITLES[name])

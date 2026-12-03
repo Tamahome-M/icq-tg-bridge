@@ -125,9 +125,16 @@ def attachment_tag(attach) -> str:
     return "[вложение]"
 
 
+def forward_content(msg):
+    link = _attr(msg, "link")
+    if not _attr(msg, "attaches") and _enum_value(_attr(link, "type", "")).upper() == "FORWARD":
+        return _attr(link, "message") or msg
+    return msg
+
+
 def media_kind(msg) -> str:
     """Что во вложении: фото, видео, голосовое — или ничего."""
-    for attach in _attr(msg, "attaches", []) or []:
+    for attach in _attr(forward_content(msg), "attaches", []) or []:
         kind = _enum_value(_attr(attach, "type", "")).upper()
         if kind == "PHOTO":
             return "photo"
@@ -142,8 +149,9 @@ def media_kind(msg) -> str:
 
 def describe_message(msg) -> str:
     """Текст сообщения; для вложений — пометка, как у стороны Telegram."""
-    text = (_attr(msg, "text", "") or "").strip()
-    tags = [t for t in (attachment_tag(a) for a in _attr(msg, "attaches", []) or []) if t]
+    content = forward_content(msg)
+    text = (_attr(msg, "text") or _attr(content, "text") or "").strip()
+    tags = [t for t in (attachment_tag(a) for a in _attr(content, "attaches", []) or []) if t]
     tag = " ".join(dict.fromkeys(tags))
     if tag and text:
         return f"{tag} {text}"
@@ -643,7 +651,7 @@ class MaxSide:
             shown = await self.on_message(to_peer(chat_id), sender, text, ts, 0, attach=attach,
                                           message_id=_attr(message, "id", 0),
                                           source_ts=int(_attr(message, "time", 0) or 0),
-                                          mention=not mine and self.mentions_me(message))
+                                          mention=not mine and self.mentions_me(message), outgoing=mine)
             if (self.cfg.mark_read and shown and not mine
                     and (self.phone_online is None or self.phone_online())):
                 try:
@@ -733,10 +741,7 @@ class MaxSide:
         message = await self._quote_source(peer_id, message_id)
         if message is None:
             return None
-        content = message
-        link = _attr(message, "link", None)
-        if not _attr(content, "attaches", []) and _enum_value(_attr(link, "type", "")).upper() == "FORWARD":
-            content = _attr(link, "message", None) or message
+        content = forward_content(message)
         media = []
         chat_id = from_peer(peer_id)
         for attach in _attr(content, "attaches", []) or []:
@@ -814,7 +819,9 @@ class MaxSide:
                                                     source_chat_id=from_peer(source_peer))
         message_id = int(_attr(message, "id", 0) or 0)
         self._remember_own(from_peer(peer_id), message_id)
-        return message_id or None
+        if not message_id:
+            return None
+        return SentMessage(message_id, message_id, describe_message(message), media_kind(message))
 
     async def set_typing(self, peer_id: int, active: bool) -> None:
         return None                        # PyMax этого не умеет
@@ -933,9 +940,9 @@ class MaxSide:
             text = describe_message(msg)
             if not text:
                 continue
-            who, _ = await self._who(msg, kind == "user", chat_name)
+            who, mine = await self._who(msg, kind == "user", chat_name)
             items.append(HistoryItem(when, who, text, int(_attr(msg, "id", 0) or 0),
-                                     media_kind(msg)))
+                                     media_kind(msg), outgoing=mine))
         items.reverse()
         return items
 
@@ -1102,7 +1109,7 @@ class MaxSide:
             log.warning("MAX: сообщение %s в чате %s не нашлось: %s", message_id, chat_id, exc)
             return None
         attach = None
-        for candidate in _attr(msg, "attaches", []) or []:
+        for candidate in _attr(forward_content(msg), "attaches", []) or []:
             if _enum_value(_attr(candidate, "type", "")).upper() == "FILE":
                 attach = candidate
                 break
@@ -1156,7 +1163,7 @@ class MaxSide:
 
     @staticmethod
     def _first_media(msg):
-        for attach in _attr(msg, "attaches", []) or []:
+        for attach in _attr(forward_content(msg), "attaches", []) or []:
             if _enum_value(_attr(attach, "type", "")).upper() in ("PHOTO", "VIDEO", "AUDIO"):
                 return attach
         return None
