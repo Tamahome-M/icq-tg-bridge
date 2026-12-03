@@ -119,7 +119,7 @@ class Bridge:
         }
         self._old_mirrors = self.storage.legacy_mirrors()
         for peer in list(self._old_mirrors):
-            if self._network_key(peer) != "telegram" or peer in BOT_PEERS or not self.active["telegram"]:
+            if self._network_key(peer) != "telegram" or peer in BOT_PEERS:
                 self.storage.resolve_legacy_mirrors(peer, self._old_mirrors.pop(peer), set())
         self._switches = {name: asyncio.Lock() for name in self.active}
         self._roster_lock = asyncio.Lock()
@@ -1251,6 +1251,7 @@ class Bridge:
         """
         if not text:
             return False
+        mirror_to = self.oscar.session if outgoing and self.oscar.online else None
         contact = self.storage.contact_by_peer(peer_id, topic_id)
         if not topic_id and (contact is None or contact.gone):
             # Сообщение без темы из чата, который у нас разложен на темы, —
@@ -1293,6 +1294,15 @@ class Bridge:
         if self.storage.message_processed(uin, message_id):
             log.debug("повтор сообщения %s в %s — уже обработано", message_id, name)
             return False
+
+        if outgoing:
+            # The owner has already seen this on another device. A late provider event or
+            # a session change during name/typing lookup must not replay it on the next login.
+            if (mirror_to is None or self.oscar.session is not mirror_to or not self.oscar.online
+                    or (ts and ts < getattr(mirror_to, "ready_at", 0))):
+                self.storage.note_delivered(peer_id, ts, topic_id, message_id)
+                return False
+            always = False  # Only an incoming call or a phone request needs durable forced delivery.
 
         # Статус в Jimm решает, что доставлять, а что придержать или пропустить.
         net = self.network_of(peer_id)
@@ -2078,35 +2088,39 @@ class Bridge:
                 if catch_up is not None:
                     catch_up.cancel()
                     await asyncio.gather(catch_up, return_exceptions=True)
-                if name == "telegram" and self._old_mirrors and not self._stopping:
-                    await self._resolve_old_mirrors(False)
                 # Не оставляем браузер с заблокированным профилем или старый
                 # клиент/задачи MAX после неудачной попытки запуска.
                 await self._stop_network(name, side)
             if not self._stopping and self.active[name]:
                 await asyncio.sleep(minutes * 60)
 
-    async def _resolve_old_mirrors(self, connected: bool) -> None:
-        for peer, ids in list(self._old_mirrors.items()):
+    async def _resolve_old_mirrors(self) -> None:
+        resolved = False
+        for peer, ids in self._old_mirrors.items():
             for start in range(0, len(ids), 100):
-                batch = ids[start:start+100]
-                own = set()
-                if connected:
-                    try:
-                        own = await asyncio.wait_for(self.telegram.outgoing_ids(peer, batch), timeout=8)
-                    except Exception as exc:
-                        log.debug("не удалось уточнить направление старой очереди Telegram: %s", type(exc).__name__)
+                batch = ids[start:start + 100]
+                try:
+                    own = await asyncio.wait_for(self.telegram.outgoing_ids(peer, batch), timeout=8)
+                except Exception as exc:
+                    # Keep ambiguous legacy rows until Telegram can identify the sender.
+                    log.debug("не удалось уточнить направление старой очереди Telegram: %s", type(exc).__name__)
+                    break
                 self.storage.resolve_legacy_mirrors(peer, batch, own)
+                resolved = True
                 self.oscar.wake_sender()
-            del self._old_mirrors[peer]
-        if policy.releases(self.mode):
+        # Offline read events and queue limits may also have removed candidates.
+        self._old_mirrors = self.storage.legacy_mirrors()
+        if resolved and policy.releases(self.mode):
             await self.release_held()
 
     async def _catch_up_network(self, name: str) -> None:
         try:
             if name == "telegram" and self._old_mirrors:
-                await self._resolve_old_mirrors(True)
+                await self._resolve_old_mirrors()
             await self.catch_up(name)
+            while name == "telegram" and self._old_mirrors:
+                await asyncio.sleep(ROSTER_REFRESH_SECONDS)
+                await self._resolve_old_mirrors()
         except Exception:
             log.exception("%s: не удалось догрузить пропущенное", NET_TITLES[name])
 
