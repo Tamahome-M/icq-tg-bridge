@@ -1546,6 +1546,14 @@ public class ContactList implements CommandListener, VirtualTreeCommands,
 			}
 
 			/* Add message to chat */
+			if (message.isOutgoingCopy())
+			{
+				ChatHistory.addMyMessage(cItem, message.getText(), message.getNewDate(),
+						cItem.getStringValue(ContactItem.CONTACTITEM_NAME), -1, message);
+				cItem.setBooleanValue(ContactItem.CONTACTITEM_HAS_CHAT, true);
+				contactChanged(cItem, true, renamed);
+				return false; // No incoming alert, vibration or unread count.
+			}
 			boolean wasUnread = cItem.isContainingUnreadMessages();
 			ChatHistory.addMessage(cItem, message);
 

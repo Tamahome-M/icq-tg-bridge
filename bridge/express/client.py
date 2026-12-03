@@ -419,7 +419,7 @@ class ExpressSide:
                                           attach=f"{kind}:{number}" if kind else "",
                                           mention=message.mentions_me, always=bool(message.call),
                                           message_id=message.id,
-                                          source_ts=message.sent_mark or int(message.ts * 1000))
+                                          source_ts=message.sent_mark or int(message.ts * 1000), outgoing=message.outgoing)
             if (self.cfg.mark_read and shown and not message.outgoing
                     and (self.phone_online is None or self.phone_online())):
                 await self.client.mark_read(message.chat_id)
@@ -527,7 +527,8 @@ class ExpressSide:
         if message is None:
             return None
         chat_id = await self._chat_id(peer_id, topic_id)
-        return await self._sent(chat_id, self.client.forward(message, chat_id))
+        sent = await self._sent(chat_id, self.client.forward(message, chat_id))
+        return SentMessage(sent, sent.message_id, describe_message(message), media_kind(message))
 
     async def quote_content(self, peer_id: int, source_id: str,
                             topic_id: int = 0) -> QuoteContent | None:
@@ -627,11 +628,11 @@ class ExpressSide:
             text = describe_message(message)
             if not text:
                 continue
-            who, _ = self._who(message, private, chat_name)
+            who, mine = self._who(message, private, chat_name)
             items.append(HistoryItem(when, who, text, message_number(message.id),
                                      media_kind(message),
                                      thread_topic(message.id) if message.thread_started else 0,
-                                     source_id=message.id))
+                                     source_id=message.id, outgoing=mine))
         items.reverse()
         return items
 

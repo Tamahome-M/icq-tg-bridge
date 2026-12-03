@@ -4,7 +4,7 @@
 #include <stdexcept>
 namespace tmm {
 namespace wire {
-const unsigned tmmProtocolVersion = 132;
+const unsigned tmmProtocolVersion = 133;
 struct Error : std::runtime_error {
     explicit Error(const std::string &s) : std::runtime_error(s) {}
 };

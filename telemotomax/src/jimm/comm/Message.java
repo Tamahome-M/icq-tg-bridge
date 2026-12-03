@@ -95,6 +95,12 @@ public abstract class Message
 
 	// Date of dispatch
 	private long newDate;
+	private boolean outgoingCopy;
+	public boolean isOutgoingCopy() { return outgoingCopy; }
+	public void setOutgoingCopy(long utc)
+	{
+		if (utc > 0) { outgoingCopy = true; newDate = Util.gmtTimeToLocalTime(utc); }
+	}
 
 	protected Message(long date, String rcvrUin, String sndrUin, int messageType)
 	{

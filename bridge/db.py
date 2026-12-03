@@ -202,6 +202,13 @@ class Storage:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN message_id TEXT NOT NULL DEFAULT ''")
             if "source_ts" not in columns:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN source_ts INTEGER NOT NULL DEFAULT 0")
+            if "outgoing" not in columns:
+                with self._message_transaction():
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN outgoing INTEGER NOT NULL DEFAULT 0")
+                    # Older queues only stored the label. Verify candidate message IDs upstream.
+                    self.conn.execute(f"UPDATE {table} SET outgoing=-1 WHERE substr(text,1,3)='Я: ' "
+                                      "AND message_id != '' AND message_id NOT GLOB '*[^0-9]*' "
+                                      "AND uin IN (SELECT uin FROM contacts)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS held_uin ON held(uin)")
         held_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(held)")}
         if "attach" not in held_columns:
@@ -437,7 +444,7 @@ class Storage:
     def queue(self, uin: int, text: str, limit_per_chat: int, forced: bool = False,
               url: str = "", ts: int = 0, attach: str = "", mention: bool = False,
               message_id: int | str = 0, source_message_id: int | str | None = None,
-              source_ts: int = 0) -> bool:
+              source_ts: int = 0, outgoing: bool = False) -> bool:
         """forced — ответ на команду или звонок: доставляем при любом статусе.
 
         mention — обращение ко мне: обходит мьют, сохраняя ограничения
@@ -457,12 +464,12 @@ class Storage:
             if message_id:
                 self.conn.execute(
                     "UPDATE contacts SET last_ts = MAX(last_ts, ?) WHERE uin = ?", (ts, uin))
-            if not forced and self._inbox_read(uin, source_id, ts, source_ts):
+            if not forced and not outgoing and self._inbox_read(uin, source_id, ts, source_ts):
                 return False
             self.conn.execute(
-                "INSERT INTO pending (uin, text, ts, forced, url, attach, mention, message_id, source_ts) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (uin, text, ts, int(forced), url, attach, int(mention), source_id, source_ts),
+                "INSERT INTO pending (uin, text, ts, forced, url, attach, mention, message_id, source_ts, outgoing) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (uin, text, ts, int(forced), url, attach, int(mention), source_id, source_ts, outgoing),
             )
             self.conn.execute(
                 "DELETE FROM pending WHERE uin = ? AND id NOT IN ("
@@ -520,20 +527,40 @@ class Storage:
             for table in ("pending", "held"):
                 guard = " AND forced=0" if table == "pending" else ""
                 cur = self.conn.execute(
-                    f"DELETE FROM {table} WHERE uin IN ({recipients}){guard} AND {predicate}",
+                    f"DELETE FROM {table} WHERE uin IN ({recipients}){guard} AND outgoing=0 AND {predicate}",
                     (*args, mark))
                 removed.append(cur.rowcount)
         return tuple(removed)
 
-    def peek_pending(self) -> list[tuple[int, int, str, int, bool, str, str, bool]]:
+    def legacy_mirrors(self) -> dict[int, list[int]]:
+        rows = self.conn.execute("SELECT peer_id,message_id FROM contacts JOIN pending USING(uin) WHERE outgoing=-1 "
+                                 "UNION SELECT peer_id,message_id FROM contacts JOIN held USING(uin) WHERE outgoing=-1")
+        peers = {}
+        for peer, source in rows:
+            peers.setdefault(peer, []).append(int(source))
+        return peers
+
+    def resolve_legacy_mirrors(self, peer: int, ids: list[int], own: set[int]) -> None:
+        values = [(mid in own, mid in own, peer, str(mid)) for mid in ids]
+        with self._message_transaction():
+            for table in ("pending", "held"):
+                self.conn.executemany(f"UPDATE {table} SET outgoing=?, text=CASE WHEN ? THEN substr(text,4) ELSE text END "
+                                      "WHERE uin IN (SELECT uin FROM contacts WHERE peer_id=?) "
+                                      "AND message_id=? AND outgoing=-1", values)
+            # An inbox read may have arrived while Telegram was being queried.
+            for topic, mark, by_id in self.conn.execute("SELECT topic_id,mark,by_id FROM inbox_reads WHERE peer_id=?",
+                                                       (peer,)).fetchall():
+                self.drop_read_inbox(peer, mark, by_id=bool(by_id), topic_id=None if topic == -1 else topic)
+
+    def peek_pending(self, *, with_direction: bool = False) -> list[tuple]:
         """Записи, ожидающие отправки. Уже отправленные, но ещё не
         подтверждённые, пропускаем — чтобы не слать их повторно."""
         rows = self.conn.execute(
-            "SELECT id, uin, text, ts, forced, url, attach, mention FROM pending WHERE sent_at = 0 "
+            "SELECT id, uin, text, ts, forced, url, attach, mention, outgoing FROM pending WHERE sent_at = 0 AND outgoing>=0 "
             "ORDER BY id"
         ).fetchall()
         return [(r["id"], r["uin"], r["text"], r["ts"], bool(r["forced"]), r["url"],
-                 r["attach"], bool(r["mention"])) for r in rows]
+                 r["attach"], bool(r["mention"])) + ((bool(r["outgoing"]),) if with_direction else ()) for r in rows]
 
     def pending_message_id(self, row_id: int) -> str:
         return self.pending_source(row_id)[0]
@@ -579,25 +606,26 @@ class Storage:
     # --- придержанное на время «занят» ----------------------------------
 
     def hold(self, uin: int, text: str, ts: int, limit_per_chat: int,
-             message_id: int | str = 0, attach: str = "", source_ts: int = 0) -> None:
+             message_id: int | str = 0, attach: str = "", source_ts: int = 0, outgoing: bool = False) -> None:
         source_id = str(message_id or "")
-        if self._inbox_read(uin, source_id, ts, source_ts):
+        if not outgoing and self._inbox_read(uin, source_id, ts, source_ts):
             return
-        self.conn.execute("INSERT INTO held (uin, text, ts, message_id, attach, source_ts) VALUES (?, ?, ?, ?, ?, ?)",
-                          (uin, text, ts, source_id, attach, source_ts))
+        self.conn.execute("INSERT INTO held (uin, text, ts, message_id, attach, source_ts, outgoing) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                          (uin, text, ts, source_id, attach, source_ts, outgoing))
         self.conn.execute(
             "DELETE FROM held WHERE uin = ? AND id NOT IN ("
             "  SELECT id FROM held WHERE uin = ? ORDER BY id DESC LIMIT ?)",
             (uin, uin, limit_per_chat),
         )
 
-    def take_held(self, with_source: bool = False) -> list[tuple]:
+    def take_held(self, with_source: bool = False, *, with_direction: bool = False) -> list[tuple]:
         """Забирает придержанное целиком: что доставить, решает мост."""
-        rows = self.conn.execute("SELECT uin, text, ts, message_id, attach, source_ts FROM held ORDER BY id").fetchall()
+        rows = self.conn.execute("SELECT uin, text, ts, message_id, attach, source_ts, outgoing FROM held WHERE outgoing>=0 ORDER BY id").fetchall()
         if rows:
-            self.conn.execute("DELETE FROM held")
-        return [(r["uin"], r["text"], r["ts"], r["message_id"], r["attach"], r["source_ts"]) if with_source
-                else (r["uin"], r["text"], r["ts"]) for r in rows]
+            self.conn.execute("DELETE FROM held WHERE outgoing>=0")
+        if not with_source:
+            return [(r["uin"], r["text"], r["ts"]) for r in rows]
+        return [tuple(r) if with_direction else tuple(r)[:-1] for r in rows]
 
     def held_count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) AS c FROM held").fetchone()["c"]

@@ -237,18 +237,25 @@ async def run_bridge(directory):
     await bridge.on_phone_privacy(cx.uin,True)
     await bridge.on_phone_remove(cx.uin,False)
     assert "Codex" in sent[-1][1] and not bridge.storage.contact_by_peer(CODEX_PEER).gone
-    assert await bridge.fetch_history(cx.uin,1) is None
+    rows, _ = await bridge.fetch_history(cx.uin, 1)
+    assert rows and rows[0][4] == sent[-1][2]["message_id"] and not rows[0][2]
     await bridge.refresh_roster()
     assert not bridge.storage.contact_by_peer(CODEX_PEER).gone
-    # Одинаковые номера картинок у двух ботов не пересекаются.
-    for bot, color in ((bridge.codex,"red"),(bridge.assistant,"blue")):
-        out = io.BytesIO(); Image.new("RGB",(5,5),color).save(out,format="PNG")
-        before = bot._image_files()
-        path = Path(bot.outdir) / (color + ".png")
-        path.write_bytes(out.getvalue())
-        bot._collect_images(before)
-    one = await bridge.fetch_attachment(cx.uin,"photo:1")
-    two = await bridge.fetch_attachment(cl.uin,"photo:1")
+    # A real image-generating turn records its stable photo descriptor.
+    for bot, contact, color in ((bridge.codex, cx, "red"), (bridge.assistant, cl, "blue")):
+        async def image_run(argv, text):
+            path = Path(bot.outdir) / (color + ".png")
+            Image.new("RGB", (5, 5), color).save(path, format="PNG")
+            return result("Фото", "cx") if bot is bridge.codex else {"type":"result","result":"Фото","session_id":"cl"}
+        bot._run = image_run
+        await bridge.ask_assistant(contact, "нарисуй")
+        desc = sent[-1][2]["attach"]
+        if bot is bridge.codex:
+            assert desc == "photo:" + str(sent[-1][2]["message_id"])
+            one = await bridge.fetch_attachment(cx.uin, desc)
+        else:
+            assert desc == "photo:1"
+            two = await bridge.fetch_attachment(cl.uin, desc)
     assert one and two and one != two
     bridge.codex = None
     await bridge.on_phone_message(cx.uin,"выключен")

@@ -735,6 +735,10 @@ class Session:
                     and owner._quiet_delivery)
 
     @property
+    def outgoing_copies(self) -> bool:
+        return (self.tmm_version or (0, 0)) >= (1, 33)
+
+    @property
     def photo_albums(self) -> bool:
         owner = self.server.session if self.service_only else self
         return owner is not None and (owner.tmm_version or (0, 0)) >= (1, 32)
@@ -1189,12 +1193,12 @@ class Session:
         rows = self.server.sift_pending()
         selected = self.quiet_uins
         count = 0
-        for row_id, sender, text, ts, _url, attach in rows:
+        for row_id, sender, text, ts, _url, attach, outgoing in rows:
             if self.closed:
                 return
             if self.server.session is not self or self.quiet_uins is not selected:
                 break  # finish the batch, then filter the remaining rows again
-            if self.silent_for(sender, row_id):
+            if outgoing or self.silent_for(sender, row_id):
                 continue  # the legacy batch cannot carry the silent ICBM flag
             if self.quote_enabled(sender) and self.server.storage.pending_message_id(row_id):
                 continue  # normal ICBM delivery carries the reference after the offline batch
@@ -1447,7 +1451,7 @@ class Session:
 
     async def deliver(self, uin: int, text: str, wait_ack: bool = False,
                       row_id: int | None = None, url: str = "", attach: str = "",
-                      message_id: int | str = 0, silent: bool = False) -> bool:
+                      message_id: int | str = 0, silent: bool = False, outgoing_at: int = 0) -> bool:
         """Отправляет текст телефону. True — кадры ушли в сокет.
 
         В режиме подтверждений сообщение уходит расширенным форматом (канал 2),
@@ -1462,7 +1466,7 @@ class Session:
                 last = index == len(members) - 1
                 if not await self.deliver(uin, text if index == 0 else "[фото]", wait_ack,
                                           row_id if last else None, url if index == 0 else "",
-                                          member, int(member[6:]), silent):
+                                          member, int(member[6:]), silent, outgoing_at):
                     return False
             return True
         if members:
@@ -1483,6 +1487,8 @@ class Session:
         # ничего не добавляем — он получит пометку [фото] в тексте, как и было.
         ref = self.server.message_ref(uin, message_id or (self.server.storage.pending_message_id(row_id) if row_id else 0)) if self.quote_enabled(uin) else b""
         ref_tlv = tlv(C.TLV_TMM_MESSAGE_REF, ref) if ref else b""
+        if outgoing_at and self.outgoing_copies:
+            ref_tlv += tlv(C.TLV_TMM_OUTGOING, struct.pack(">I", outgoing_at & 0xffffffff))
         sender_name = self.sender_name_tlv(uin)
         silent_tlv = tlv(C.TLV_TMM_SILENT, b"\x01") if silent and self.quiet_delivery else b""
         extra = b""
@@ -2438,20 +2444,20 @@ class OscarServer:
     # --- доставка -------------------------------------------------------
 
     async def push(self, uin: int, text: str, row_id: int | None = None,
-                   url: str = "", attach: str = "") -> bool:
+                   url: str = "", attach: str = "", outgoing_at: int = 0) -> bool:
         """Отправляет одну запись очереди телефону."""
         if not self.online:
             return False
 
         session = self.session
         with_ack = self.use_ack and self.ack_works is not False
+        options = {}
+        if outgoing_at:
+            options["outgoing_at"] = outgoing_at
         if getattr(session, "quiet_delivery", False):
-            sent = await session.deliver(uin, text, wait_ack=with_ack, row_id=row_id,
-                                         url=url, attach=attach,
-                                         silent=session.silent_for(uin, row_id))
-        else:
-            sent = await session.deliver(uin, text, wait_ack=with_ack, row_id=row_id,
-                                         url=url, attach=attach)
+            options["silent"] = session.silent_for(uin, row_id)
+        sent = await session.deliver(uin, text, wait_ack=with_ack, row_id=row_id,
+                                     url=url, attach=attach, **options)
         if not sent or self.session is not session or session.closed:
             return False
 
@@ -2468,7 +2474,7 @@ class OscarServer:
     async def deliver(self, uin: int, text: str, forced: bool = False,
                       url: str = "", ts: int = 0, attach: str = "", mention: bool = False,
                       message_id: int | str = 0, source_message_id: int | str | None = None,
-                      source_ts: int = 0) -> bool:
+                      source_ts: int = 0, outgoing: bool = False) -> bool:
         """Принимает сообщение к доставке.
 
         Пишем в очередь и будим отправителя. Ждать подтверждения прямо здесь
@@ -2479,7 +2485,7 @@ class OscarServer:
         текущего статуса и избранного.
         """
         if not self.storage.queue(uin, text, self.cfg.offline_queue_per_chat,
-                                  forced, url, ts, attach, mention, message_id, source_message_id, source_ts):
+                                  forced, url, ts, attach, mention, message_id, source_message_id, source_ts, outgoing):
             return False
         self.wake_sender()
         return True
@@ -2676,7 +2682,7 @@ class OscarServer:
                         stale, ACK_GRACE)
             self.wake_sender()
 
-    def sift_pending(self) -> list[tuple[int, int, str, int, str, str]]:
+    def sift_pending(self) -> list[tuple[int, int, str, int, str, str, bool]]:
         """Разбирает очередь по текущему статусу.
 
         Возвращает то, что можно слать. Статус мог смениться, пока сообщения
@@ -2686,19 +2692,21 @@ class OscarServer:
         """
         if getattr(self.session, "quiet_delivery", False) and not self.session.quiet_synced:
             return []  # do not apply mute policy until the client's selection arrives
-        keep: list[tuple[int, int, str, int, str, str]] = []
+        keep = []
         skipped = 0
-        for row_id, uin, text, ts, forced, url, attach, mention in self.storage.peek_pending():
+        for row_id, uin, text, ts, forced, url, attach, mention, outgoing in self.storage.peek_pending(with_direction=True):
             verdict = "send" if forced else self.verdict_for(uin, mention)
             if verdict != "send":
                 message_id, source_ts = self.storage.pending_source(row_id)
                 self.storage.drop_pending(row_id)
                 if verdict == "hold":
                     self.storage.hold(uin, text, ts, self.cfg.offline_queue_per_chat,
-                                      message_id, attach, source_ts)
+                                      message_id, attach, source_ts, outgoing)
                 skipped += 1
                 continue
-            keep.append((row_id, uin, text, ts, url, attach))
+            if outgoing and not getattr(self.session, "outgoing_copies", False):
+                text, outgoing = "Я: " + text, False
+            keep.append((row_id, uin, text, ts, url, attach, outgoing))
         if skipped:
             log.info("по текущему статусу пропущено %d накопленных сообщений", skipped)
         return keep
@@ -2714,17 +2722,17 @@ class OscarServer:
         session = self.session
         selected = getattr(session, "quiet_uins", None)
         sent = 0
-        for row_id, uin, text, ts, url, attach in rows:
+        for row_id, uin, text, ts, url, attach, outgoing in rows:
             if not self.online:
                 break
             if self.session is not session or getattr(session, "quiet_uins", None) is not selected:
                 self.wake_sender()
                 return  # a new full list requires filtering the remaining rows again
             # Метку времени получает только то, что успело полежать в очереди.
-            if time.time() - ts > STALE_SECONDS:
+            if not outgoing and time.time() - ts > STALE_SECONDS:
                 stamp = time.strftime("%d.%m %H:%M", time.localtime(ts))
                 text = f"[{stamp}] {text}"
-            if not await self.push(uin, text, row_id, url, attach):
+            if not await self.push(uin, text, row_id, url, attach, **({"outgoing_at": ts} if outgoing else {})):
                 break
             sent += 1
         if sent < len(rows):

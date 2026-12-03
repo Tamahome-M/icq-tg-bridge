@@ -138,8 +138,8 @@ async def run():
     class TG:
         async def get_input_entity(self,peer): return peer
         async def __call__(self,req): self.request=req; return object()
-        def _get_response_message(self,req,result,peer): return [NS(id=987)]
-    tg=TelegramSide.__new__(TelegramSide);tg.client=TG()
+        def _get_response_message(self,req,result,peer): return [NS(id=987,action=None,media=None,message="forwarded")]
+    tg=TelegramSide.__new__(TelegramSide);tg.client=TG();tg._sending={};tg._own_ids={}
     assert await tg.quote(-100333,-100111,123,77)==987
     req=tg.client.request
     assert req.id==[123] and req.from_peer==-100111 and req.to_peer==-100333 and req.top_msg_id==77

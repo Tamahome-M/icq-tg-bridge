@@ -56,13 +56,22 @@ class HistoryItem:
     thread: int = 0        # topic_id обсуждения, начатого под этим сообщением; 0 — нет
     source_id: str = ""    # исходное сообщение для цитирования
     attach: str = ""       # у фотоальбома содержит ID всех снимков
+    outgoing: bool = False
+
+    @property
+    def attachment(self) -> str:
+        if self.attach:
+            return self.attach
+        return f"{self.kind}:{self.msg_id}" if self.msg_id and self.kind in ("photo", "video", "voice", "file") else ""
 
 
 class SentMessage(int):
     """Read/receipt marker compatible with int, plus the source network's ID."""
-    def __new__(cls, receipt: int, message_id: int | str):
+    def __new__(cls, receipt: int, message_id: int | str, text: str = "", kind: str = ""):
         result = super().__new__(cls, receipt)
         result.message_id = message_id
+        result.text = text
+        result.kind = kind
         return result
 
 

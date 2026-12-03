@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import os
 import sys
 import tempfile
@@ -323,15 +324,16 @@ async def main() -> None:
 
     said: list[str] = []
 
-    async def deliver(uin, text, wait_ack=False, row_id=None, url="", attach="", forced=False):
+    async def deliver(uin, text, wait_ack=False, row_id=None, url="", attach="", forced=False, source_message_id=0, ts=0, outgoing=False):
         said.append(text)
         return True
 
-    async def fetch_history(uin, count, offset=0):
-        return [("[16.09 12:00] Вася: последнее", "")], False
+    async def fetch_history(contact, count, offset=0):
+        from bridge.history import HistoryItem
+        return [HistoryItem(dt.datetime.now(dt.timezone.utc), "Вася", "последнее", 567)], False
 
     bridge.oscar.deliver = deliver
-    bridge.fetch_history = fetch_history
+    bridge._history_page = fetch_history
     assert await bridge.open_chat(lost.uin) is True
     assert bridge.storage.contact_by_uin(lost.uin).hidden == 0, "скрытие должно сняться"
     assert lost.uin in {c.uin for c in bridge.roster()}, "чат должен вернуться в список"
@@ -359,8 +361,7 @@ async def main() -> None:
     assert said[-1] == "[фото] отправлено", said
 
     # История пачками: вторая пачка — то, что старее первой.
-    del bridge.fetch_history          # выше он был подменён ради open_chat
-    import datetime as dt
+    del bridge._history_page          # выше он был подменён ради open_chat
     from bridge.history import HistoryItem
     when = dt.datetime(2026, 9, 17, 9, 0, tzinfo=dt.timezone.utc)
     whole = [HistoryItem(when, "Вася", f"строка {n}") for n in range(1, 8)]

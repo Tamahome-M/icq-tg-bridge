@@ -381,6 +381,7 @@ public class ActionListener
 				// picture. Plain Jimm never looks past the body, so it is
 				// harmless for it.
 				String senderName = readSenderName(buf, marker);
+				long outgoingAt = 0;
 				byte[] messageRef = null;
 				byte[] attachToken = null;
 				int attachKind = 0;
@@ -393,6 +394,8 @@ public class ActionListener
 					int extType = Util.getWord(buf, extMarker);
 					int extLength = Util.getTlvLength(buf, extMarker, buf.length);
 					if (extLength < 0) break;
+					if (extType == 0x9006 && extLength == 4)
+						outgoingAt = Util.getDWord(buf, extMarker + 4);
 //#sijapp cond.if modules_MOTOMAGX="true"#
 					if (extType == 0x9005 && extLength == 1 && buf[extMarker + 4] == 1)
 						silent = true;
@@ -496,6 +499,7 @@ public class ActionListener
 //#sijapp cond.end#
 						plainMsg.setAttach(attachToken, attachKind);
 						plainMsg.setMessageRef(messageRef);
+						plainMsg.setOutgoingCopy(outgoingAt);
 						plainMsg.setSenderName(senderName);
 						MainThread.addMessageSerially(plainMsg);
 					}
@@ -676,6 +680,7 @@ public class ActionListener
 //#sijapp cond.end#
 						message.setAttach(attachToken, attachKind);
 						message.setMessageRef(messageRef);
+						message.setOutgoingCopy(outgoingAt);
 						message.setSenderName(senderName);
 						MainThread.addMessageSerially(message);
 

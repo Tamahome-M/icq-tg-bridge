@@ -84,6 +84,7 @@ TLV_TMM_ATTACH = 0x9001
 TLV_TMM_ERROR_TEXT = 0x9003      # UTF-8 пояснение ошибки истории, TeleMotoMax 0.86+
 TLV_TMM_SENDER_NAME = 0x9004     # UTF-8 имя отправителя вне списка, TeleMotoMax 1.20+
 TLV_TMM_SILENT = 0x9005          # ровно byte 1: без звука и вибрации, при CAP_TMM_QUIET_DELIVERY
+TLV_TMM_OUTGOING = 0x9006        # uint32, Unix time of an already-sent outgoing message (1.33+)
 ATTACH_PHOTO = 0x01
 ATTACH_VIDEO = 0x02          # превью видео: картинка, как фото, только кадр
 ATTACH_VOICE = 0x03          # голосовое: картинки нет, только «Прослушать»

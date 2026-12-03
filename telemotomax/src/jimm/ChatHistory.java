@@ -986,11 +986,18 @@ public class ChatHistory
 	}
 
 	static protected synchronized void addMyMessage(ContactItem contact, String message,
-			long time, String ChatName, int messId)
+			long time, String ChatName, int messId, Message copy)
 	{
 		String uin = contact.getStringValue(ContactItem.CONTACTITEM_UIN);
 		if (!historyTable.containsKey(uin)) newChatForm(contact, ChatName);
-		addTextToForm(uin, ResourceBundle.getString("me"), message, "", time, false, false, messId);
+		String me = ResourceBundle.getString("me");
+		addTextToForm(uin, me, message, copy instanceof UrlMessage ? ((UrlMessage)copy).getUrl() : "",
+				time, false, false, messId, copy == null ? null : copy.getAttachToken(),
+				copy == null ? 0 : copy.getAttachKind(), copy == null ? null : copy.getMessageRef());
+		//#sijapp cond.if modules_HISTORY is "true" #
+		if (Options.getBoolean(Options.OPTION_HISTORY))
+			HistoryStorage.addText(uin, message, (byte) 1, me, time);
+		//#sijapp cond.end#
 	}
 
 	// Add text to message form
