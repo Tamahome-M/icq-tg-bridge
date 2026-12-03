@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 import logging
 import os
 import tempfile
@@ -20,7 +21,7 @@ from . import photos
 from .photos import PhotoStore
 from .phonebook import directory
 from . import profiles
-from .quotes import QuoteError, check_size, filename, text_parts, utf16_size
+from .quotes import QuoteError, text_parts, utf16_size
 from .render import Item, RenderStore, Transcoder
 from .videos import VideoSpec, VideoStore
 from .webserver import PhotoServer
@@ -1488,23 +1489,28 @@ class Bridge:
             await self.side_for(contact.peer_id).set_typing(contact.peer_id, active)
 
     def quote_supported(self, uin: int) -> bool:
+        """Whether this contact has upstream message IDs the phone can quote."""
         contact = self.storage.contact_by_uin(uin)
         return bool(contact and contact.peer_id not in BOT_PEERS)
 
     async def on_phone_quote(self, target_uin: int, source_uin: int, message_id: int) -> str:
         target = self.storage.contact_by_uin(target_uin)
         source = self.storage.contact_by_uin(source_uin)
-        if not target or not source or not self.quote_supported(source_uin) or not self.quote_supported(target_uin):
+        if not target or not source or source.peer_id in BOT_PEERS or target.peer_id == ASSISTANT_PEER:
             return "Цитирование недоступно в этом чате."
-        def network(peer):
-            return "express" if is_express_peer(peer) else "max" if is_max_peer(peer) else "telegram"
-        source_network, target_network = network(source.peer_id), network(target.peer_id)
+        to_codex = target.peer_id == CODEX_PEER
+        if to_codex and self.codex is None:
+            return "Контакт Codex выключен в настройках моста."
+        source_network = self._network_key(source.peer_id)
+        target_network = "codex" if to_codex else self._network_key(target.peer_id)
         source_side = getattr(self, source_network)
         target_side = getattr(self, target_network)
-        if (source_side is None or target_side is None or
-                not self.active.get(source_network, False) or not self.active.get(target_network, False)):
+        if (source_side is None or not self.active.get(source_network)
+                or (not to_codex and (target_side is None or not self.active.get(target_network)))):
             return "Сеть выключена. Включите её в настройках."
-        unavailable = self.network_error(source.peer_id) or self.network_error(target.peer_id)
+        unavailable = self.network_error(source.peer_id)
+        if not unavailable and not to_codex:
+            unavailable = self.network_error(target.peer_id)
         if unavailable:
             return unavailable
         try:
@@ -1519,31 +1525,28 @@ class Bridge:
                 else:
                     sent = await source_side.quote(target.peer_id, source.peer_id, message_id, target.topic_id)
             else:
-                content = await source_side.quote_content(source.peer_id, message_id, source.topic_id)
+                options = {}
+                if to_codex and source_network == "telegram":
+                    options["group_photos"] = getattr(self.oscar.session, "photo_albums", False)
+                content = await source_side.quote_content(source.peer_id, message_id, source.topic_id, **options)
                 if content is None or not (content.text or content.media):
                     return "Исходное сообщение недоступно: оно удалено или пересылка запрещена."
+                if to_codex and any(m.kind not in ("photo", "file") for m in content.media):
+                    return "В Codex можно цитировать текст и фотографии. В сообщении есть другое вложение."
                 network_name = NET_TITLES[source_network]
                 header = f"Цитировано из {network_name}, чат «{source.title}»:\n"
                 sent = None
-                # Всё скачиваем до первой отправки: ошибка одного вложения
-                # не должна превращать цитату в текст с потерянными файлами.
                 with tempfile.TemporaryDirectory(prefix="bridge-quote-") as folder:
-                    remaining = self.cfg.render_source_max_mb * 1024 * 1024
-                    if content.media:
-                        check_size(sum(m.size for m in content.media), remaining)
-                    files = []
-                    for index, media in enumerate(content.media):
-                        directory = Path(folder) / str(index)
-                        directory.mkdir()
-                        name = filename(media.name)
-                        path = str(directory / name)
-                        await media.save(path, remaining)
-                        size = Path(path).stat().st_size
-                        if not size:
-                            raise QuoteError("Вложение цитаты пустое. Ничего не отправлено.")
-                        check_size(size, remaining)
-                        remaining -= size
-                        files.append((media, path, name))
+                    files = await content.download(folder, self.cfg.render_source_max_mb * 1024 * 1024)
+                    if to_codex:
+                        with ExitStack() as inputs:
+                            images = await self.codex.stage_quote_images([path for _, path, _ in files], inputs)
+                            task = self._start_assistant(target, header + content.text, quote_images=images)
+                            # A queued turn can be cancelled even before its coroutine starts.
+                            owned = inputs.pop_all()
+                            task.add_done_callback(lambda _: owned.close())
+                        log.info("цитата из «%s» в Codex принята, фото: %d", source.title, len(images))
+                        return ""
                     in_caption = bool(files) and utf16_size(header + content.text) <= 1024
                     caption = header + content.text if in_caption else header
                     for index, (media, path, name) in enumerate(files):
@@ -1580,9 +1583,7 @@ class Bridge:
         if contact.peer_id in BOT_PEERS:
             # Галочку телефону — сразу, ответ придёт отдельным сообщением,
             # когда бот закончит думать.
-            task = asyncio.create_task(self.ask_assistant(contact, text))
-            self._background.add(task)
-            task.add_done_callback(self._background.discard)
+            self._start_assistant(contact, text)
             return -1
 
         command = history.parse(text)
@@ -1609,7 +1610,13 @@ class Bridge:
             await self.reply(contact, f"Не отправлено в {self.network_of(contact.peer_id)}: {type(exc).__name__}")
             return None
 
-    async def ask_assistant(self, contact: Contact, text: str) -> None:
+    def _start_assistant(self, contact: Contact, text: str, *, quote_images: list[str] | None = None) -> asyncio.Task:
+        task = asyncio.create_task(self.ask_assistant(contact, text, quote_images=quote_images))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    async def ask_assistant(self, contact: Contact, text: str, *, quote_images: list[str] | None = None) -> None:
         """Вопрос одному из ботов: пока он думает, на телефоне «печатает»."""
         bot = self.bot_for(contact.peer_id)
         name = "Codex" if contact.peer_id == CODEX_PEER else "Claude"
@@ -1632,7 +1639,11 @@ class Bridge:
         log.debug("вопрос %s: %s", name, stripped[:300])
         await self.oscar.notify_typing(contact.uin, True)
         try:
-            answer = await bot.ask(stripped)
+            if quote_images is None:
+                answer = await bot.ask(stripped)
+            else:
+                answer = await bot.ask(stripped, quote_images=quote_images)
+            reply_images = bot.take_images()
         except AssistantError as exc:
             log.warning("%s не ответил: %s", name, exc)
             await self.reply(contact, f"{name} не ответил: {exc}")
@@ -1650,7 +1661,7 @@ class Bridge:
         await self.reply(contact, answer)
         # Картинки, которые бот сохранил, — следом, фотографиями: телефон
         # попросит каждую по токену, и мост ужмёт её под экран.
-        for number, filename in bot.take_images():
+        for number, filename in reply_images:
             log.info("%s прислал картинку %s (№%d)", name, filename, number)
             await self.oscar.deliver(contact.uin, f"[фото] {os.path.splitext(filename)[0]}",
                                      forced=True, attach=f"photo:{number}")

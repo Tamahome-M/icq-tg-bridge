@@ -7,6 +7,8 @@ on:
       - 'bridge/codex*.py'
       - 'contrib/codex-podman/**'
       - 'tests/test_codex_podman.py'
+      - 'tests/codex_image_endpoint.py'
+      - 'tests/test_codex_quotes.py'
       - '.github/workflows/codex-podman.yml'
   pull_request:
     paths:
@@ -14,6 +16,8 @@ on:
       - 'bridge/codex*.py'
       - 'contrib/codex-podman/**'
       - 'tests/test_codex_podman.py'
+      - 'tests/codex_image_endpoint.py'
+      - 'tests/test_codex_quotes.py'
       - '.github/workflows/codex-podman.yml'
   workflow_dispatch:
 
@@ -27,6 +31,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Check phone quotes from Telegram, MAX and eXpress
+        run: |
+          python3 -m venv "$RUNNER_TEMP/quote-tests"
+          "$RUNNER_TEMP/quote-tests/bin/pip" install -q -r requirements.txt
+          "$RUNNER_TEMP/quote-tests/bin/python" tests/test_codex_quotes.py
       - name: Install rootless Podman tools
         run: |
           sudo apt-get update -qq
