@@ -464,7 +464,7 @@ class Storage:
             if message_id:
                 self.conn.execute(
                     "UPDATE contacts SET last_ts = MAX(last_ts, ?) WHERE uin = ?", (ts, uin))
-            if not forced and not outgoing and self._inbox_read(uin, source_id, ts, source_ts):
+            if not forced and self._inbox_read(uin, source_id, ts, source_ts):
                 return False
             self.conn.execute(
                 "INSERT INTO pending (uin, text, ts, forced, url, attach, mention, message_id, source_ts, outgoing) "
@@ -527,7 +527,7 @@ class Storage:
             for table in ("pending", "held"):
                 guard = " AND forced=0" if table == "pending" else ""
                 cur = self.conn.execute(
-                    f"DELETE FROM {table} WHERE uin IN ({recipients}){guard} AND outgoing=0 AND {predicate}",
+                    f"DELETE FROM {table} WHERE uin IN ({recipients}){guard} AND {predicate}",
                     (*args, mark))
                 removed.append(cur.rowcount)
         return tuple(removed)
@@ -541,12 +541,14 @@ class Storage:
         return peers
 
     def resolve_legacy_mirrors(self, peer: int, ids: list[int], own: set[int]) -> None:
-        values = [(mid in own, mid in own, peer, str(mid)) for mid in ids]
         with self._message_transaction():
             for table in ("pending", "held"):
-                self.conn.executemany(f"UPDATE {table} SET outgoing=?, text=CASE WHEN ? THEN substr(text,4) ELSE text END "
-                                      "WHERE uin IN (SELECT uin FROM contacts WHERE peer_id=?) "
-                                      "AND message_id=? AND outgoing=-1", values)
+                candidates = "uin IN (SELECT uin FROM contacts WHERE peer_id=?) AND message_id=? AND outgoing=-1"
+                keep_forced = " AND forced=0" if table == "pending" else ""
+                self.conn.executemany(f"DELETE FROM {table} WHERE {candidates}{keep_forced}",
+                                      ((peer, str(mid)) for mid in own))
+                self.conn.executemany(f"UPDATE {table} SET outgoing=0 WHERE {candidates}",
+                                      ((peer, str(mid)) for mid in ids))
             # An inbox read may have arrived while Telegram was being queried.
             for topic, mark, by_id in self.conn.execute("SELECT topic_id,mark,by_id FROM inbox_reads WHERE peer_id=?",
                                                        (peer,)).fetchall():
@@ -579,6 +581,12 @@ class Storage:
         self.conn.execute("UPDATE pending SET sent_at = ? WHERE id = ?",
                           (int(time.time()), row_id))
 
+    def discard_session_mirrors(self) -> None:
+        """Mirrors belong to one live phone. A quote requested by the phone is a forced copy."""
+        with self._message_transaction():
+            self.conn.execute("DELETE FROM pending WHERE outgoing=1 AND forced=0")
+            self.conn.execute("DELETE FROM held WHERE outgoing=1")
+
     def reset_sent(self, older_than: int | None = None) -> int:
         """Возвращает в очередь отправленное, но не подтверждённое.
 
@@ -608,7 +616,7 @@ class Storage:
     def hold(self, uin: int, text: str, ts: int, limit_per_chat: int,
              message_id: int | str = 0, attach: str = "", source_ts: int = 0, outgoing: bool = False) -> None:
         source_id = str(message_id or "")
-        if not outgoing and self._inbox_read(uin, source_id, ts, source_ts):
+        if self._inbox_read(uin, source_id, ts, source_ts):
             return
         self.conn.execute("INSERT INTO held (uin, text, ts, message_id, attach, source_ts, outgoing) VALUES (?, ?, ?, ?, ?, ?, ?)",
                           (uin, text, ts, source_id, attach, source_ts, outgoing))

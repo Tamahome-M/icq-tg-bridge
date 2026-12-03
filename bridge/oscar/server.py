@@ -134,6 +134,7 @@ class Session:
         self.offline_ids: list[int] = []
         self.authorized = False
         self.ready = False
+        self.ready_at = 0
         self.closed = False
         self.encrypted = False
         self._plain_started = False
@@ -1165,6 +1166,7 @@ class Session:
         if self.ready:
             return
         self.ready = True
+        self.ready_at = int(time.time())
         if self.service_only:
             return          # соединение за аватарками: ни списка статусов, ни очереди
         log.info("клиент готов: %s, %r", self.peer, self.client_name)
@@ -2402,6 +2404,9 @@ class OscarServer:
         return f"{host}:{self.cfg.bos_port or self.cfg.oscar_port}"
 
     def session_arrived(self, session: Session) -> None:
+        if self.session is not session:
+            # Also clears unacknowledged mirrors left by a bridge process that stopped abruptly.
+            self.storage.discard_session_mirrors()
         if self.session is not None and self.session is not session:
             # Телефон переподключился, а старое соединение ещё живо. Всё, что
             # ушло туда без подтверждения, возвращаем в очередь сейчас — иначе
@@ -2431,6 +2436,7 @@ class OscarServer:
             self.awaiting.clear()
             # Неподтверждённое отправим заново, когда телефон вернётся.
             try:
+                self.storage.discard_session_mirrors()
                 returned = self.storage.reset_sent()
             except Exception:
                 returned = 0     # мост останавливается, база уже закрыта
@@ -2484,6 +2490,8 @@ class OscarServer:
         любом статусе. mention — упоминание: обходит мьют, но зависит от
         текущего статуса и избранного.
         """
+        if outgoing and not forced and not self.online:
+            return False
         if not self.storage.queue(uin, text, self.cfg.offline_queue_per_chat,
                                   forced, url, ts, attach, mention, message_id, source_message_id, source_ts, outgoing):
             return False
