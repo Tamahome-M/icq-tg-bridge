@@ -464,6 +464,13 @@ class TelegramSide:
         except Exception:
             log.exception("ошибка обработки события Telegram")
 
+    async def _album_neighbours(self, peer, anchor):
+        nearby = await self.client.get_messages(peer, limit=2 * MAX_ALBUM_PHOTOS,
+                                                offset_id=anchor.id, add_offset=-MAX_ALBUM_PHOTOS)
+        topic = topic_of(anchor)
+        return {m.id: m for m in nearby if getattr(m, "grouped_id", None) == anchor.grouped_id
+                and topic_of(m) == topic and utils.get_peer_id(m.peer_id) == peer}
+
     async def _deliver_group(self, key, events_by_id, earlier) -> None:
         peer, topic, group, outgoing = key
         anchor = next(iter(events_by_id.values()))
@@ -473,13 +480,7 @@ class TelegramSide:
             # IDs, so one late/missing update cannot split a complete album.
             messages = {}
             try:
-                nearby = await asyncio.wait_for(self.client.get_messages(
-                    peer, limit=2 * MAX_ALBUM_PHOTOS, offset_id=anchor.message.id,
-                    add_offset=-MAX_ALBUM_PHOTOS), timeout=3)
-                for msg in nearby:
-                    if (getattr(msg, "grouped_id", None) == group and topic_of(msg) == topic
-                            and utils.get_peer_id(msg.peer_id) == peer):
-                        messages[msg.id] = msg
+                messages = await asyncio.wait_for(self._album_neighbours(peer, anchor.message), timeout=3)
             except Exception:
                 log.debug("не удалось уточнить состав фотоальбома %s", group, exc_info=True)
             if len(messages) < 2:
@@ -1054,10 +1055,26 @@ class TelegramSide:
         message = await self._quote_source(peer_id, message_id, topic_id)
         return describe_message(message) if message else None
 
-    async def quote_content(self, peer_id: int, message_id: int, topic_id: int = 0) -> QuoteContent | None:
+    async def quote_content(self, peer_id: int, message_id: int, topic_id: int = 0,
+                            *, group_photos: bool = False) -> QuoteContent | None:
         message = await self._quote_source(peer_id, message_id, topic_id)
         if message is None:
             return None
+        if group_photos and message.grouped_id is not None and isinstance(message.media, types.MessageMediaPhoto):
+            members = await self._album_neighbours(peer_id, message)
+            members[message.id] = message
+            post = [members[i] for i in sorted(members)]
+            # Both live delivery and server history use the first photo as the album's reference.
+            if message.id == post[0].id and is_photo_album(post):
+                if any(m.noforwards for m in post):
+                    return None
+                parts = [self._quote_item(m) for m in post]
+                return QuoteContent("\n".join(p.text for p in parts if p.text),
+                                    [media for part in parts for media in part.media])
+        return self._quote_item(message)
+
+    @staticmethod
+    def _quote_item(message) -> QuoteContent:
         kind = media_kind(message)
         if not kind and getattr(message, "document", None):
             kind = "file"  # Keep stickers as their original file, too.

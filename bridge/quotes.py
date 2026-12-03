@@ -24,6 +24,25 @@ class QuoteContent:
     text: str
     media: list[QuoteMedia] = field(default_factory=list)
 
+    async def download(self, folder: str, maximum: int) -> list[tuple[QuoteMedia, str, str]]:
+        """Finish every download before sending anything to the destination."""
+        if self.media:
+            check_size(sum(m.size for m in self.media), maximum)
+        files = []
+        for index, media in enumerate(self.media):
+            directory = Path(folder) / str(index)
+            directory.mkdir()
+            name = filename(media.name)
+            path = str(directory / name)
+            await media.save(path, maximum)
+            size = Path(path).stat().st_size
+            if not size:
+                raise QuoteError("Вложение цитаты пустое. Ничего не отправлено.")
+            check_size(size, maximum)
+            maximum -= size
+            files.append((media, path, name))
+        return files
+
 
 def utf16_size(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2

@@ -706,6 +706,12 @@ CLI задаются в `args`, например `--profile phone`.
 изображений, для плана Free он выключен. Скриншоты, графики и рисунки через
 Python/Pillow доступны независимо от ImageGen. [Условия в коде Codex CLI](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/core/src/tools/spec_plan.rs#L821-L855)
 
+Чтобы обсудить снимок, выберите «Цитировать» на сообщении с фото в Telegram,
+MAX или eXpress. Откройте чат Codex и выберите «Цитировать сюда». Мост передаст
+исходное изображение и подпись прямо из сети, даже если вы не открывали фото
+на телефоне. Для Telegram-альбома, который показан одним сообщением, передаются
+все его фотографии. После ответа можно задать вопрос о снимке в том же чате.
+
 ## Статус в Jimm управляет доставкой
 
 Статус, выставленный на телефоне, решает, что до него доезжает:
@@ -1325,6 +1331,7 @@ INFO    oscar    сессия 91.78.159.171:24529 закрыта: молчани
 .venv/bin/python tests/test_threegp.py         # блоки H.263 в 3GP, неизменность пакетов и смещений
 .venv/bin/python tests/test_assistant.py       # контакт «Claude»
 .venv/bin/python tests/test_codex.py           # отдельный контакт «Codex»
+.venv/bin/python tests/test_codex_quotes.py    # фото из трёх сетей через «Цитировать сюда» в Codex
 .venv/bin/python tests/test_max.py             # сторона MAX
 .venv/bin/python tests/test_max_history.py     # MAX: ручная история, квота фоновых запросов и ошибки
 .venv/bin/python tests/test_express.py         # сторона eXpress: вложения, упоминания, мьют

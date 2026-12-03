@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -113,6 +114,20 @@ async def main():
             [(screen, name)] = bot.take_images()
             assert name == "screen.png" and bot.photo_bytes(screen).startswith(b"\x89PNG\r\n\x1a\n")
 
+            # Check the exact image payload from the installed CLI in a new and a resumed conversation.
+            shutil.copyfile(Path(__file__).with_name("codex_image_endpoint.py"), root / "image-endpoint.py")
+            subprocess.run(["podman", "exec", "-d", cid, "python3", "/work/image-endpoint.py"], check=True)
+            bot.model = "gpt-5.5"
+            bot.args = ["-c", 'model_provider="fixture"', "-c", 'model_providers.fixture.name="fixture"',
+                        "-c", 'model_providers.fixture.base_url="http://127.0.0.1:18083/v1"',
+                        "-c", 'model_providers.fixture.wire_api="responses"']
+            answer = await bot.ask("Colors?", quote_images=["red.png", "blue.png"])
+            assert answer == "#ff0000 #0000ff", answer
+            thread = bot.session_id
+            assert thread and await bot.ask("Again?", quote_images=["blue.png"]) == "#0000ff"
+            assert bot.session_id == thread
+            bot.reset()
+
             # Exercise the bridge's complete question → attachment path without a paid model call.
             model = root / "draw-fixture"
             model.write_text(
@@ -130,7 +145,8 @@ async def main():
             assert name == "drawing.png" and bot.photo_bytes(number).startswith(b"\x89PNG\r\n\x1a\n")
         finally:
             await bot.podman.close()
-        print("PODMAN VERIFIED: private mount, TLS roots, CLI, drawing, browser click, live tab, screenshot, photo handoff")
+        print("PODMAN VERIFIED: private mount, TLS roots, CLI, drawing, browser click, live tab, screenshot, "
+              "photo handoff, quoted images in new and resumed turns")
 
 
 if __name__ == "__main__":
