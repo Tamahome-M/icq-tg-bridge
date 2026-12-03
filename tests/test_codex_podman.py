@@ -77,6 +77,9 @@ async def main():
                 return subprocess.check_output(["podman", "exec", cid, *args], text=True, timeout=30)
             inside("test", "!", "-e", str(private))
             inside("test", "!", "-S", "/run/podman/podman.sock")
+            inside("python3", "-c",
+                   "import ssl; assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 0, "
+                   "'system TLS trust store is empty'")
             login = root / "login-fixture"
             login.write_text('#!/bin/sh\n[ "$1" = login ] && [ "$2" = --device-auth ] && touch /work/login-ok\n')
             login.chmod(0o700)
@@ -127,7 +130,7 @@ async def main():
             assert name == "drawing.png" and bot.photo_bytes(number).startswith(b"\x89PNG\r\n\x1a\n")
         finally:
             await bot.podman.close()
-        print("PODMAN VERIFIED: private mount, CLI, drawing, browser click, live tab, screenshot, photo handoff")
+        print("PODMAN VERIFIED: private mount, TLS roots, CLI, drawing, browser click, live tab, screenshot, photo handoff")
 
 
 if __name__ == "__main__":

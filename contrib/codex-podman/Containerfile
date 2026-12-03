@@ -1,7 +1,7 @@
 FROM docker.io/library/node:22-bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends chromium fonts-dejavu-core fonts-liberation python3-pil \
+    && apt-get install -y --no-install-recommends ca-certificates chromium fonts-dejavu-core fonts-liberation python3-pil \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install --global @openai/codex@0.169.0 @playwright/mcp@0.0.86 \
     && npm cache clean --force
