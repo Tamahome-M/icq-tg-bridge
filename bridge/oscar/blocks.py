@@ -15,22 +15,26 @@ from .proto import Reader, TLVList, pstr8, pstr16, tlv, tlv_u16, tlv_u32
 
 def user_info(screenname: str, *, warning: int = 0, user_class: int | None = None,
               status: int = C.STATUS_ONLINE, signon_time: int | None = None,
-              online_seconds: int = 0, icon_hash: bytes | None = None) -> bytes:
+              online_seconds: int = 0, icon_hash: bytes | None = None,
+              compact: bool = False) -> bytes:
     """Блок сведений о пользователе — им сервер описывает и себя, и контакты."""
     if user_class is None:
         user_class = C.CLASS_FREE | C.CLASS_ICQ
     if signon_time is None:
         signon_time = int(time.time())
-    body = (
-        tlv_u16(C.UI_TLV_CLASS, user_class)
-        + tlv_u32(C.UI_TLV_SIGNON_TIME, signon_time)
+    # The Java roster only uses typing from the advertised capabilities.
+    # The class, empty external IP and generic ICQ GUID cost 30 bytes per UIN.
+    body = b"" if compact else tlv_u16(C.UI_TLV_CLASS, user_class)
+    body += (
+        tlv_u32(C.UI_TLV_SIGNON_TIME, signon_time)
         + tlv_u32(C.UI_TLV_STATUS, status)
         + tlv_u32(C.UI_TLV_ONLINE_TIME, online_seconds)
         + tlv_u32(C.UI_TLV_MEMBER_SINCE, signon_time)
-        + tlv(C.UI_TLV_EXTERNAL_IP, b"\x00\x00\x00\x00")
-        + tlv(C.UI_TLV_CAPABILITIES, CONTACT_CAPABILITIES)
     )
-    tlv_count = 7
+    if not compact:
+        body += tlv(C.UI_TLV_EXTERNAL_IP, b"\x00\x00\x00\x00")
+    body += tlv(C.UI_TLV_CAPABILITIES, CAP_TYPING if compact else CONTACT_CAPABILITIES)
+    tlv_count = 5 if compact else 7
     if icon_hash:
         # Примета аватарки: увидев её, клиент сам придёт за картинкой в
         # семейство 0x10. Хеш для него — просто ярлык: каким прислали, таким

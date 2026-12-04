@@ -1260,34 +1260,32 @@ class Session:
                 await asyncio.sleep(0.2)
 
     async def _announce_buddy_batches(self) -> None:
-        # Older TeleMotoMax parses only the first user-info record; opt in
-        # by advertised version. Classic Jimm retains individual packets.
-        parts, size = [], 0
-
-        async def flush() -> bool:
-            if not parts:
-                return True
-            if not await self.send_snac(C.BUDDY, C.BUDDY_ARRIVED, b"".join(parts)):
-                return False
-            parts.clear()
-            return True
-
-        for contact in self.server.roster():
+        contacts = self.server.roster()
+        version = self.tmm_version or (0, 0)
+        native = self.device is not None and self.device.platform == "Motorola V8 native Linux"
+        compact = not native and version >= (1, 26)
+        pause = 0.05 if compact and version >= (1, 35) else 0.2
+        index = 0
+        while index < len(contacts):
+            if index:
+                await asyncio.sleep(pause)
             if self.closed:
                 return
-            status = self.server.status_of(contact.uin)
-            record = blocks.user_info(str(contact.uin),
-                                      status=C.STATUS_WIRE_OFFLINE if status == C.STATUS_OFFLINE else status,
-                                      signon_time=self.signon_time,
-                                      icon_hash=self.server.icon_hash(contact.uin))
-            if parts and (len(parts) >= BUDDY_BURST or size + len(record) > BUDDY_BATCH_BYTES):
-                if not await flush():
-                    return
-                size = 0
-                await asyncio.sleep(0.2)
-            parts.append(record)
-            size += len(record)
-        await flush()
+            # Read these values after pacing: a live status or avatar update
+            # during the pause may already have reached the phone.
+            body = bytearray()
+            for contact in contacts[index:index + BUDDY_BURST]:
+                uin = contact.uin
+                status = self.server.status_of(uin)
+                record = blocks.user_info(str(uin), signon_time=self.signon_time,
+                                          status=C.STATUS_WIRE_OFFLINE if status == C.STATUS_OFFLINE else status,
+                                          icon_hash=self.server.icon_hash(uin), compact=compact)
+                if body and len(body) + len(record) > BUDDY_BATCH_BYTES:
+                    break
+                body.extend(record)
+                index += 1
+            if not await self.send_snac(C.BUDDY, C.BUDDY_ARRIVED, bytes(body)):
+                return
 
     async def notify_status(self, uin: int, status: int) -> None:
         icon_hash = self.server.icon_hash(uin)

@@ -860,9 +860,12 @@ public class ContactList implements CommandListener, VirtualTreeCommands,
 	// Unlike a Hashtable this has no entries, boxed keys or spare buckets.
 	static public ContactItem getItembyUIN(String uin)
 	{
-		int number;
-		try { number = Integer.parseInt(uin); }
+		try { return getItembyUIN(Integer.parseInt(uin)); }
 		catch (NumberFormatException invalid) { return null; }
+	}
+
+	static public ContactItem getItembyUIN(int number)
+	{
 		Vector source = cItems;
 		synchronized (source)
 		{
@@ -960,11 +963,17 @@ public class ContactList implements CommandListener, VirtualTreeCommands,
 	private static TreeNode presenceCurrent;
 	private static boolean presenceCaption;
 
+	private static void sortAfterPresence(TreeNode group)
+	{
+		if (!presenceGroups.contains(group)) presenceGroups.addElement(group);
+	}
+
 	// A presence packet can contain many contacts. Keep the existing nodes
 	// and cursor, sort each affected group once, then rebuild/paint once.
 	public static void beginPresenceUpdates()
 	{
 		if (presenceDepth++ != 0) return;
+		sortType = Options.getInt(Options.OPTION_CL_SORT_BY);
 		presenceCurrent = tree.getCurrentItem();
 		presenceCaption = false;
 		tree.lock();
@@ -975,7 +984,6 @@ public class ContactList implements CommandListener, VirtualTreeCommands,
 		if (--presenceDepth != 0) return;
 		try
 		{
-			sortType = Options.getInt(Options.OPTION_CL_SORT_BY);
 			for (int i = 0; i < presenceGroups.size(); i++)
 				tree.sortNode((TreeNode)presenceGroups.elementAt(i));
 			if (presenceCaption)
@@ -1038,8 +1046,10 @@ public class ContactList implements CommandListener, VirtualTreeCommands,
 		}
 		data = null;
 
-		// Does contact exists in internal list?
-		contactExistsInList = (cItems.indexOf(item) != -1);
+		// Presence records already used the UIN index. Other callers also
+		// pass removed items and contacts sharing a UIN during roster edits.
+		contactExistsInList = (presenceDepth != 0 && getItembyUIN(uin) == item)
+				|| cItems.indexOf(item) != -1;
 
 		// Lock tree repainting
 		if (presenceDepth == 0) tree.lock();
@@ -1081,9 +1091,9 @@ public class ContactList implements CommandListener, VirtualTreeCommands,
 
 		// sort group
 		boolean visibleNode = !wasDeleted && (contactExistInTree || haveToAdd);
-		if (needSorting && visibleNode && presenceDepth != 0)
+		if ((needSorting || haveToAdd) && visibleNode && presenceDepth != 0)
 		{
-			if (!presenceGroups.contains(groupNode)) presenceGroups.addElement(groupNode);
+			sortAfterPresence(groupNode);
 		}
 		else if (needSorting && visibleNode)
 		{
@@ -1202,8 +1212,26 @@ public class ContactList implements CommandListener, VirtualTreeCommands,
 		cItem.setIntValue(ContactItem.CONTACTITEM_REG, regdate);
 
 		// Update visual list
-		if (statusChanged)
-			contactChanged(cItem, false, oldWeight != cItem.getSortWeight());
+		if (statusChanged && treeBuilt)
+		{
+			boolean orderChanged = (presenceDepth == 0 || sortType == SORT_BY_STATUS)
+					&& oldWeight != cItem.getSortWeight();
+			// A regular roster contact keeps its node when the filter shows
+			// both states. Its row draws directly from cItem after unlock.
+			if (presenceDepth != 0 && !cItem.getBooleanValue(ContactItem.CONTACTITEM_IS_TEMP)
+					&& (!Options.getBoolean(Options.OPTION_CL_HIDE_OFFLINE) || (wasOnline && nowOnline)))
+			{
+				if (orderChanged)
+				{
+					TreeNode group = null;
+					if (Options.getBoolean(Options.OPTION_USE_GROUPS))
+						group = (TreeNode)gNodes.get(new Integer(cItem.getIntValue(ContactItem.CONTACTITEM_GROUP)));
+					sortAfterPresence(group == null ? tree.getRoot() : group);
+				}
+				cItem.setStatusImage();
+			}
+			else contactChanged(cItem, false, orderChanged);
+		}
 		
 		if (tree.isActive() && presenceDepth == 0)
 		{
@@ -1288,45 +1316,15 @@ public class ContactList implements CommandListener, VirtualTreeCommands,
 	//#sijapp cond.end#
 
 	static private void statusChanged(ContactItem cItem,
-			boolean wasOnline, boolean nowOnline, int tolalChanges)
+			boolean wasOnline, boolean nowOnline, int totalChange)
 	{
-		boolean changed = false;
-
-		// which group id ?
-		int groupId = cItem
-				.getIntValue(ContactItem.CONTACTITEM_GROUP);
-
-		// which group ?
-		ContactListGroupItem group = getGroupById(groupId);
-
-		// Calc online counters
-		if (wasOnline && !nowOnline)
-		{
-			onlineCounter--;
-			if (group != null)
-				group.updateCounters(-1, 0);
-			changed = true;
-		}
-
-		if (!wasOnline && nowOnline)
-		{
-			onlineCounter++;
-			if (group != null)
-				group.updateCounters(1, 0);
-			changed = true;
-		}
-
-		if (group != null && tolalChanges != 0)
-		{
-			group.updateCounters(0, tolalChanges);
-			changed |= (tolalChanges != 0);
-		}
-
-		if (changed)
-		{
-			if (presenceDepth != 0) presenceCaption = true;
-			else MainThread.updateContactListCaption();
-		}
+		if (wasOnline == nowOnline && totalChange == 0) return;
+		int onlineChange = (nowOnline ? 1 : 0) - (wasOnline ? 1 : 0);
+		onlineCounter += onlineChange;
+		ContactListGroupItem group = getGroupById(cItem.getIntValue(ContactItem.CONTACTITEM_GROUP));
+		if (group != null) group.updateCounters(onlineChange, totalChange);
+		if (presenceDepth != 0) presenceCaption = true;
+		else MainThread.updateContactListCaption();
 	}
 
 	//Updates the title of the list
