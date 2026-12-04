@@ -16,10 +16,25 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${1:-$PWD/telemotomax-build}
 NAME=${2:-TeleMotoMax}
 VERSION=$(cat "$HERE/VERSION")
-MAVEN=https://repo1.maven.org/maven2
 mkdir -p "$WORK" && cd "$WORK"
 
 say() { printf '\033[1;32m==\033[0m %s\n' "$*"; }
+
+# Устанавливаем в кэш только полностью скачанный и читаемый JAR.
+maven_jar() (
+    tmp=$(mktemp "$2.XXXXXX")
+    trap 'rm -f "$tmp"' 0
+    for repo in https://repo.maven.apache.org/maven2 https://repo1.maven.org/maven2; do
+        printf 'Скачиваю %s/%s\n' "$repo" "$1" >&2
+        if curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 "$repo/$1" -o "$tmp" &&
+            jar tf "$tmp" >/dev/null; then
+            mv -f "$tmp" "$2"
+            return 0
+        fi
+    done
+    printf 'Не удалось скачать %s с зеркал Maven Central\n' "$1" >&2
+    return 1
+)
 
 # GitHub Actions предоставляет JDK 8 в образе runner. Диагностические сборки
 # тоже ищут javac по пути <рабочий каталог>/jdk/bin/javac.
@@ -46,10 +61,10 @@ export JAVA_HOME="$WORK/jdk" PATH="$WORK/jdk/bin:$WORK/ant/bin:$PATH"
 if [ ! -f wtk/lib/jsr75.jar ]; then
     say "Заглушки CLDC/MIDP (microemu) — вместо Sun WTK"
     mkdir -p wtk/lib wtk/bin
-    curl -sfL $MAVEN/org/microemu/cldcapi11/2.0.4/cldcapi11-2.0.4.jar -o wtk/lib/cldcapi11.jar
-    curl -sfL $MAVEN/org/microemu/midpapi20/2.0.4/midpapi20-2.0.4.jar -o wtk/lib/midpapi20.jar
-    curl -sfL $MAVEN/org/microemu/microemu-jsr-135/2.0.4/microemu-jsr-135-2.0.4.jar -o wtk/lib/mmapi.jar
-    curl -sfL $MAVEN/org/microemu/microemu-jsr-75/2.0.4/microemu-jsr-75-2.0.4.jar -o wtk/lib/jsr75.jar
+    maven_jar org/microemu/cldcapi11/2.0.4/cldcapi11-2.0.4.jar wtk/lib/cldcapi11.jar
+    maven_jar org/microemu/midpapi20/2.0.4/midpapi20-2.0.4.jar wtk/lib/midpapi20.jar
+    maven_jar org/microemu/microemu-jsr-135/2.0.4/microemu-jsr-135-2.0.4.jar wtk/lib/mmapi.jar
+    maven_jar org/microemu/microemu-jsr-75/2.0.4/microemu-jsr-75-2.0.4.jar wtk/lib/jsr75.jar
     # Преверификацию (StackMap для CLDC) делает ProGuard (microedition="true"),
     # а preverify из WTK сборке всё равно нужен — подставляем заглушку.
     cp "$HERE/preverify" wtk/bin/preverify && chmod +x wtk/bin/preverify
@@ -61,8 +76,8 @@ if [ ! -f proguard/lib/proguard.jar ]; then
     # запускается. Проверено на телефоне 2026-09-15.
     say "ProGuard 4.11 (с задачей для Ant)"
     mkdir -p proguard/lib pg && cd pg
-    curl -sfL $MAVEN/net/sf/proguard/proguard-base/4.11/proguard-base-4.11.jar -o base.jar
-    curl -sfL $MAVEN/net/sf/proguard/proguard-anttask/4.11/proguard-anttask-4.11.jar -o ant.jar
+    maven_jar net/sf/proguard/proguard-base/4.11/proguard-base-4.11.jar base.jar
+    maven_jar net/sf/proguard/proguard-anttask/4.11/proguard-anttask-4.11.jar ant.jar
     jar xf base.jar && jar xf ant.jar && rm -rf META-INF && jar cf ../proguard/lib/proguard.jar proguard
     cd .. && rm -rf pg
 fi
