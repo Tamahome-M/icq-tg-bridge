@@ -77,7 +77,7 @@ public class SOCKSConnection extends Connection implements Runnable
 	//#sijapp cond.end#
 	private InputStream is;
 
-	private OutputStream os;
+	private volatile OutputStream os;
 
 	private boolean is_socks4 = false;
 
@@ -469,16 +469,20 @@ public class SOCKSConnection extends Connection implements Runnable
 	}
 
 	// Close input and output streams
-	private synchronized void closeStreams()
+	private void closeStreams()
 	{
-		try { is.close(); } catch (Exception e) {}
-		is = null;
-
-		try { os.close(); } catch (Exception e) {}
-		os = null;
-
-		try { sc.close(); } catch (Exception e) {}
-		sc = null;
+		InputStream input;
+		OutputStream output;
+		javax.microedition.io.Connection socket;
+		synchronized (this)
+		{
+			input = is; output = os; socket = sc;
+			is = null; os = null; sc = null;
+			writeStartedAt = 0;
+		}
+		try { if (socket != null) socket.close(); } catch (Exception e) {}
+		try { if (input != null) input.close(); } catch (Exception e) {}
+		try { if (output != null) output.close(); } catch (Exception e) {}
 	}
 
 	// Sends the specified packet
@@ -486,39 +490,53 @@ public class SOCKSConnection extends Connection implements Runnable
 	{
 
 		// Throw exception if output stream is not ready
-		if (os == null)
+		OutputStream out = os;
+		if (out == null)
 		{
 			throw (new JimmException(123, 0));
 		}
 
 		// Request lock on output stream
-		synchronized (os)
+		synchronized (out)
 		{
 
 			// Set sequence numbers
-			packet.setSequence(getFlapSequence());
-			if (packet instanceof ToIcqSrvPacket)
+			synchronized (this)
 			{
-				((ToIcqSrvPacket) packet).setIcqSequence(nextIcqSequence++);
+				if (out != os || getInputCloseFlag()) throw new JimmException(123, 0, this.typeNetwork);
+				packet.setSequence(getFlapSequence());
+				if (packet instanceof ToIcqSrvPacket)
+					((ToIcqSrvPacket) packet).setIcqSequence(nextIcqSequence++);
+				writeStartedAt = System.currentTimeMillis();
 			}
 
 			// Send packet and count the bytes
 			try
 			{
 				byte[] outpack = packet.toByteArray();
-				os.write(outpack);
-				os.flush();
+				out.write(outpack);
+				out.flush();
 //#sijapp cond.if modules_TRAFFIC is "true" #
 				Traffic.addOutTraffic(outpack.length + 51); // 51 is the overhead for each packet
-				MainThread.updateContactListCaption();
 //#sijapp cond.end#
 			} catch (IOException e)
 			{
-				notifyToDisconnect();
+				synchronized (this)
+				{
+					if (out != os || getInputCloseFlag()) return;
+					notifyToDisconnect();
+				}
+				throw new JimmException(120, 3, this.typeNetwork);
+			}
+			finally
+			{
+				synchronized (this) { if (out == os) writeStartedAt = 0; }
 			}
 
 		}
-
+//#sijapp cond.if modules_TRAFFIC is "true" #
+		MainThread.updateContactListCaption();
+//#sijapp cond.end#
 	}
 
 
@@ -658,11 +676,6 @@ public class SOCKSConnection extends Connection implements Runnable
 						flapHeader.length);
 				System.arraycopy(flapData, 0, rcvdPacket,
 						flapHeader.length, flapData.length);
-//#sijapp cond.if modules_TRAFFIC is "true" #
-				Traffic.addInTraffic(bReadSum + 57);
-				MainThread.updateContactListCaption();
-//#sijapp cond.end#
-
 				// Lock object and add rcvd packet to vector
 				queuePacket(rcvdPacket);
 
@@ -671,6 +684,10 @@ public class SOCKSConnection extends Connection implements Runnable
 				{
 					Icq.getWaitObj().notify();
 				}
+//#sijapp cond.if modules_TRAFFIC is "true" #
+				Traffic.addInTraffic(bReadSum + 57);
+				MainThread.updateContactListCaption();
+//#sijapp cond.end#
 			}
 
 		}

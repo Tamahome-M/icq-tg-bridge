@@ -39,7 +39,7 @@ public final class ClientPresenceTest {
         tree.activate(Jimm.display);
         rows=new Rows();rows.addAll((Vector)field(VirtualTree.class,"drawItems").get(tree));
         field(VirtualTree.class,"drawItems").set(tree,rows);
-        Display.queued.removeAllElements();((Vector)field(MainThread.class,"mainThreadTasks").get(null)).removeAllElements();
+        UiQueueProbe.reset(Display.queued);
     }
     static int status(int i){return i%10==0?ContactList.STATUS_OFFLINE:i%3==0?ContactList.STATUS_AWAY:ContactList.STATUS_ONLINE;}
     static void sorted(TreeNode root){
@@ -90,7 +90,7 @@ public final class ClientPresenceTest {
         int individual=rows.rebuilds;Display.flush();
         reset(false);TreeNode selected=tree.findNodeByData(null,contacts.elementAt(40));tree.setCurrentItem(selected);rows.rebuilds=0;
         dispatch(initial);
-        check(Display.queued.size()==1 && ((Vector)field(MainThread.class,"mainThreadTasks").get(null)).size()==2,"one packet produced per-contact UI tasks");
+        check(Display.queued.size()==1 && UiQueueProbe.size()==1,"one packet produced per-contact UI tasks");
         check(((ContactItem)contacts.elementAt(1)).getIntValue(ContactItem.CONTACTITEM_STATUS)==ContactList.STATUS_OFFLINE,"comm thread updated UI state");
         Display.flush();verify(false);
         check(tree.getCurrentItem()==selected,"selected contact jumped during initial statuses");

@@ -14,6 +14,7 @@ from tests.test_client_ui import STUBS
 
 def make_stubs():
     stubs = dict(STUBS)
+    stubs['jimm/UiQueueProbe.java'] = (root/'tests/java/UiQueueProbe.java').read_text()
     for name in ['jimm/JimmUI.java', 'jimm/MainThread.java', 'jimm/util/ResourceBundle.java',
                  'DrawControls/TextList.java', 'DrawControls/VirtualList.java',
                  'DrawControls/VirtualListCommands.java']:

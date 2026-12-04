@@ -9,7 +9,7 @@ import jimm.comm.connections.*;
 public final class CommAuditSocketTest {
  static Field f(Class c,String n)throws Exception{Field f=c.getDeclaredField(n);f.setAccessible(true);return f;}
  static void check(boolean b,String why){if(!b)throw new AssertionError(why);}
- static final class Handle implements javax.microedition.io.SocketConnection {
+ static class Handle implements javax.microedition.io.SocketConnection {
   public void close(){}public InputStream openInputStream(){return null;}public OutputStream openOutputStream(){return null;}
   public DataInputStream openDataInputStream(){return null;}public DataOutputStream openDataOutputStream(){return null;}
   public void setSocketOption(byte o,int v){}public int getSocketOption(byte o){return 0;}
@@ -41,6 +41,7 @@ public final class CommAuditSocketTest {
  static void ordered()throws Exception{
   SOCKETConnection conn=new SOCKETConnection();Thread receiver=start(conn,new ByteArrayInputStream(frame(123)));join(receiver);
   check(JimmException.errors==0 && Icq.isConnected(),"EOF disconnects session before its final complete frame is processed");
+  check(conn.getReceivedFrameCount()==1,"a complete frame counts before dispatch and EOF is not data");
   Packet data=conn.getPacket();check(data instanceof SnacPacket && ((SnacPacket)data).getReference()==123,"last authorization reply was lost");eof(conn);conn.forceDisconnect();
   System.out.println("PASS: complete final frame delivered before EOF, without premature session teardown");
  }
@@ -66,8 +67,45 @@ public final class CommAuditSocketTest {
   SOCKETConnection conn=new SOCKETConnection();join(start(conn,new ByteArrayInputStream(new byte[0])));
   check(JimmException.errors==1 && !Icq.isConnected() && conn.available()==0,"empty EOF no longer reports immediate connection failure");
  }
+ static void blockedOutput() throws Exception {
+  final SOCKETConnection conn = new SOCKETConnection();
+  final CountDownLatch writing = new CountDownLatch(1);
+  final CountDownLatch socketClosed = new CountDownLatch(1);
+  final Throwable[] error = new Throwable[1];
+  Handle socket = new Handle() {
+   public void close() { socketClosed.countDown(); }
+  };
+  OutputStream out = new OutputStream() {
+   public void write(int value) {}
+   public synchronized void flush() throws IOException {
+    writing.countDown();
+    try {
+     if (!socketClosed.await(2, TimeUnit.SECONDS))
+      throw new AssertionError("physical socket was not closed before its output wrapper");
+    } catch (InterruptedException e) { throw new AssertionError(e); }
+    throw new IOException("socket closed");
+   }
+   public synchronized void close() {}
+  };
+  f(SOCKETConnection.class, "sc").set(conn, socket);
+  f(SOCKETConnection.class, "os").set(conn, out);
+  Thread writer = new Thread(new Runnable() {
+   public void run() {
+    try { conn.sendPacket(new Packet(5, new byte[0])); }
+    catch (Throwable e) { error[0] = e; }
+   }
+  });
+  writer.start();
+  check(writing.await(2, TimeUnit.SECONDS), "writer did not reach flush");
+  check(conn.getWriteStartedAt() > 0, "a stalled physical write must be visible");
+  conn.forceDisconnect();
+  writer.join(2000);
+  check(!writer.isAlive() && error[0] == null && conn.getWriteStartedAt() == 0,
+        "closing a stalled socket did not release the writer cleanly: " + error[0]);
+  System.out.println("PASS: stalled flush remains observable and closing the socket releases it");
+ }
  public static void main(String[] args)throws Exception{
-  try{new Icq();ordered();inFlight();cancelAndReuse();empty();}
+  try{new Icq();ordered();inFlight();cancelAndReuse();empty();blockedOutput();}
   finally{Icq.disconnect(true);Jimm.getTimerRef().cancel();}
  }
 }

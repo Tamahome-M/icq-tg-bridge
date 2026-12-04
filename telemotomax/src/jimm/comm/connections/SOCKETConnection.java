@@ -63,7 +63,7 @@ public class SOCKETConnection extends Connection implements Runnable
 	//#sijapp cond.end#
 	private InputStream is;
 
-	private OutputStream os;
+	private volatile OutputStream os;
 	private static final class CryptoDeadline extends java.util.TimerTask
 	{
 		private volatile javax.microedition.io.Connection socket;
@@ -106,6 +106,7 @@ public class SOCKETConnection extends Connection implements Runnable
 		{
 			if (typeNetwork == JimmException.ICQ_MAIN && !Icq.isConnectionOwner(this)) throw new JimmException(140, 0, false);
 			generation = ++connectGeneration;
+			writeStartedAt = 0;
 			state = false;
 			rcvThread = null;
 			setInputCloseFlag(false);
@@ -195,11 +196,13 @@ public class SOCKETConnection extends Connection implements Runnable
 		synchronized (out)
 		{
 
-			// Set sequence numbers
-			packet.setSequence(getFlapSequence());
-			if (packet instanceof ToIcqSrvPacket)
+			synchronized (this)
 			{
-				((ToIcqSrvPacket) packet).setIcqSequence(nextIcqSequence++);
+				if (out != os || getInputCloseFlag()) throw new JimmException(123, 0, this.typeNetwork);
+				packet.setSequence(getFlapSequence());
+				if (packet instanceof ToIcqSrvPacket)
+					((ToIcqSrvPacket) packet).setIcqSequence(nextIcqSequence++);
+				writeStartedAt = System.currentTimeMillis();
 			}
 
 			// Send packet and count the bytes
@@ -210,18 +213,26 @@ public class SOCKETConnection extends Connection implements Runnable
 				out.flush();
 //#sijapp cond.if modules_TRAFFIC is "true" #
 				Traffic.addOutTraffic(outpack.length + 51); // 51 is the overhead for each packet
-				MainThread.updateContactListCaption();
 //#sijapp cond.end#
 			} catch (IOException e)
 			{
-				boolean closing = getInputCloseFlag();
-				state = false;
-				notifyToDisconnect();
-				if (!closing) throw new JimmException(120, 3, this.typeNetwork);
+				synchronized (this)
+				{
+					if (out != os || getInputCloseFlag()) return;
+					state = false;
+					notifyToDisconnect();
+				}
+				throw new JimmException(120, 3, this.typeNetwork);
+			}
+			finally
+			{
+				synchronized (this) { if (out == os) writeStartedAt = 0; }
 			}
 
 		}
-
+//#sijapp cond.if modules_TRAFFIC is "true" #
+		MainThread.updateContactListCaption();
+//#sijapp cond.end#
 	}
 
 
@@ -333,11 +344,6 @@ public class SOCKETConnection extends Connection implements Runnable
 					ready = rcvdPacket;
 				}
 				bReadSum = flapLen;
-				// Count the data
-//#sijapp cond.if modules_TRAFFIC is "true" #
-				Traffic.addInTraffic(bReadSum + 57);
-				MainThread.updateContactListCaption();
-//#sijapp cond.end#
 
 				// Reusing this Connection cannot put an old frame in the new queue.
 				synchronized (this)
@@ -352,6 +358,10 @@ public class SOCKETConnection extends Connection implements Runnable
 				{
 					Icq.getWaitObj().notify();
 				}
+//#sijapp cond.if modules_TRAFFIC is "true" #
+				Traffic.addInTraffic(bReadSum + 57);
+				MainThread.updateContactListCaption();
+//#sijapp cond.end#
 			}
 
 			// Auth servers close after their final reply. Reporting EOF here
@@ -411,14 +421,15 @@ public class SOCKETConnection extends Connection implements Runnable
 		}
 		finally
 		{
+			try { if (socket != null) socket.close(); } catch (Exception ignore) {}
 			try { if (source != null) source.close(); } catch (Exception ignore) {}
 			try { if (destination != null) destination.close(); } catch (Exception ignore) {}
-			try { if (socket != null) socket.close(); } catch (Exception ignore) {}
 			synchronized (this)
 			{
 				if (receiver == rcvThread)
 				{
 					state = false;
+					writeStartedAt = 0;
 					is = null; os = null; sc = null;
 				}
 			}
@@ -450,10 +461,13 @@ public class SOCKETConnection extends Connection implements Runnable
 			++connectGeneration;
 			input = is; output = os; socket = sc;
 			is = null; os = null; sc = null; state = false;
+			rcvThread = null;
+			writeStartedAt = 0;
 		}
+		// Abort the physical transport before closing a wrapper that may wait on a writer.
+		try { if (socket != null) socket.close(); } catch (Throwable ignore) {}
 		try { if (input != null) input.close(); } catch (Throwable ignore) {}
 		try { if (output != null) output.close(); } catch (Throwable ignore) {}
-		try { if (socket != null) socket.close(); } catch (Throwable ignore) {}
 	}
 
 	public void forceDisconnect()

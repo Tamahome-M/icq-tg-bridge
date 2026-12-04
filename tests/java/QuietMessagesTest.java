@@ -25,22 +25,21 @@ public final class QuietMessagesTest {
         check(Icq.CAP_TMM.length==16 && Icq.CAP_TMM[6]==(v8?1:0),"capability leaks to legacy client or has wrong bit");
         try{Message.class.getMethod("isSilent");check(v8,"legacy message retains quiet implementation");}
         catch(NoSuchMethodException absent){check(!v8,"V8 quiet flag missing");}
-        Vector tasks=(Vector)f(MainThread.class,"mainThreadTasks").get(null);
         jimm.comm.ActionListener listener=new jimm.comm.ActionListener();
         Method forward=m(jimm.comm.ActionListener.class,"forward",Packet.class);
         DataInputStream in=new DataInputStream(new FileInputStream(path));int count=in.readUnsignedShort();
         for(int i=0;i<count;i++){
             String name=new String(blob(in),"UTF-8");byte[] packet=blob(in);boolean quiet=in.readBoolean();byte[] ack=blob(in);
-            tasks.removeAllElements();Display.queued.removeAllElements();socket.packets.removeAllElements();
+            UiQueueProbe.reset(Display.queued);socket.packets.removeAllElements();
             forward.invoke(listener,new SnacPacket(4,7,1,new byte[0],packet));
-            check(tasks.size()==2,"packet did not queue exactly one message: "+name);
-            Message message=(Message)((Object[])tasks.elementAt(1))[0];
+            check(UiQueueProbe.size()==1,"packet did not queue exactly one message: "+name);
+            Message message=(Message)UiQueueProbe.first()[0];
             check("Тихое сообщение".equals(message.getText()),"text lost: "+name);
             if(v8)check(((Boolean)Message.class.getMethod("isSilent").invoke(message)).booleanValue()==quiet,"quiet flag parse: "+name);
             check(socket.packets.size()==(ack.length==0?0:1),"ACK suppressed by quiet flag: "+name);
             if(ack.length!=0)check(Arrays.equals(ack,((SnacPacket)socket.packets.firstElement()).getDataRef()),"ACK changed: "+name);
         }
-        tasks.removeAllElements();Display.queued.removeAllElements();f(MainThread.class,"queueScheduled").setBoolean(null,false);f(MainThread.class,"queuedBytes").setInt(null,0);in.close();
+        UiQueueProbe.reset(Display.queued);in.close();
         System.out.println("PASS: channel 1/2 exact silent TLV, malformed/unknown values ignored, text and ACKs preserved; variant capability");
     }
     static PlainMessage message(String uin,boolean quiet)throws Exception{

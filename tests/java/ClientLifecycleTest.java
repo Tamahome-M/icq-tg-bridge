@@ -5,7 +5,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import jimm.Jimm;
-import jimm.JimmException;
 import jimm.TimerTasks;
 import jimm.comm.ConnectAction;
 import jimm.comm.Icq;
@@ -60,20 +59,7 @@ public final class ClientLifecycleTest {
 
     private static final class Socket extends Connection {
         int pings;
-        CountDownLatch entered;
-        CountDownLatch finish;
-        boolean fail;
-
-        public void sendPacket(Packet packet) throws JimmException {
-            pings++;
-            if (entered != null) {
-                entered.countDown();
-                try { await(finish); }
-                catch (Exception e) { throw new RuntimeException(e); }
-            }
-            if (fail) throw new JimmException(120, 3, JimmException.ICQ_MAIN);
-        }
-
+        public void sendPacket(Packet packet) { pings++; }
         public void forceDisconnect() { }
     }
 
@@ -181,75 +167,6 @@ public final class ClientLifecycleTest {
         System.out.println("PASS: stale timer sends no ping to the new session");
     }
 
-    private static void activeKeepalive() throws Exception {
-        Socket socket = new Socket();
-        set("thread", new Thread());
-        set("c", socket);
-        set("connected", true);
-        TimerTasks timer = keepalive((Thread) get("thread"), socket);
-        set("keepAliveTimerTask", timer);
-        Icq.resetPingWatch();
-        timer.run();
-        check(socket.pings == 1 && Icq.getPingMisses() == 0,
-            "active timer did not send exactly one ping");
-        // Preserve the watchdog's timestamp ordering even on a fast desktop JVM.
-        set("lastServerData", 0L);
-        timer.run();
-        timer.run();
-        check(socket.pings == 3 && Icq.getPingMisses() == 2,
-            "unanswered active pings were not counted");
-        Icq.noteServerData();
-        timer.run();
-        check(socket.pings == 4 && Icq.getPingMisses() == 0,
-            "server reply did not reset the active watchdog");
-        Icq.disconnect(true);
-        System.out.println("PASS: active timer sends once and retains reply monitoring");
-    }
-
-    private static void inflightKeepalive(boolean fail) throws Exception {
-        Socket oldSocket = new Socket();
-        oldSocket.fail = fail;
-        oldSocket.entered = new CountDownLatch(1);
-        oldSocket.finish = new CountDownLatch(1);
-        set("thread", new Thread());
-        set("c", oldSocket);
-        set("connected", true);
-        final TimerTasks timer = keepalive((Thread) get("thread"), oldSocket);
-        set("keepAliveTimerTask", timer);
-        final Throwable[] error = new Throwable[1];
-        Thread sending = new Thread(new Runnable() {
-            public void run() {
-                try { timer.run(); }
-                catch (Throwable e) { error[0] = e; }
-            }
-        });
-        sending.start();
-        try {
-            await(oldSocket.entered);
-            Icq.disconnect(true);
-            Socket newSocket = new Socket();
-            set("thread", new Thread());
-            set("c", newSocket);
-            set("connected", true);
-            Icq.resetPingWatch();
-            oldSocket.finish.countDown();
-            join(sending);
-            check(error[0] == null, "old ping raised an unhandled exception: " + error[0]);
-            check(oldSocket.pings == 1 && newSocket.pings == 0,
-                "in-flight ping changed its destination");
-            check(((Long) get("lastPingAt")).longValue() == 0,
-                "old ping changed the replacement watchdog");
-            check(Icq.isConnected() && get("c") == newSocket,
-                "old ping error disconnected the replacement session");
-        } finally {
-            oldSocket.finish.countDown();
-            join(sending);
-            Icq.disconnect(true);
-        }
-        System.out.println(fail ? "PASS: old ping failure preserves the new session" :
-            "PASS: in-flight old ping leaves the new watchdog untouched");
-    }
-
     public static void main(String[] args) {
         int status = 0;
         try {
@@ -258,9 +175,6 @@ public final class ClientLifecycleTest {
             disconnectBeforeStartup(client);
             staleThreadExit();
             staleKeepalive();
-            activeKeepalive();
-            inflightKeepalive(false);
-            inflightKeepalive(true);
         } catch (Throwable e) {
             e.printStackTrace();
             status = 1;

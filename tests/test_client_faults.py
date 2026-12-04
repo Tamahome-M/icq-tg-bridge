@@ -23,7 +23,7 @@ def ui_stubs(audio=False):
     stubs.pop('jimm/ChatTextList.java')
     stubs['javax/microedition/lcdui/Display.java'] = stubs['javax/microedition/lcdui/Display.java'].replace(
         'queued.addElement(r);', 'if(fail)throw new OutOfMemoryError("UI scheduling");queued.addElement(r);').replace(
-        'public static java.util.Vector queued=', 'public static boolean fail;public static java.util.Vector queued=')
+        'public static java.util.Vector queued=', 'public static volatile boolean fail;public static java.util.Vector queued=')
     stubs['javax/microedition/lcdui/Font.java'] = stubs['javax/microedition/lcdui/Font.java'].replace(
         'public static long measured;', 'public static Runnable beforeMeasure;public static long measured;').replace(
         'int width=0;measured+=length;', 'if(beforeMeasure!=null){Runnable once=beforeMeasure;beforeMeasure=null;once.run();}int width=0;measured+=length;')

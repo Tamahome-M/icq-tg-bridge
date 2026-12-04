@@ -1,9 +1,8 @@
 """Exercise actual Icq/TimerTasks ping thresholds without waiting real minutes.
 
 Usage: python tests/test_client_pings.py BUILD_WORK [COMPILED_CLASSES]
-Socket, settings and error UI are stubbed. The error handler records the
-disconnect request and uses the real Icq.disconnect; settings/RMS have their
-own coverage in test_client_ui and test_settings_navigation.
+The real communication loop and network error handler run with a gated socket.
+The scheduler records reconnects instead of logging in to a real bridge.
 """
 
 from pathlib import Path
@@ -25,30 +24,38 @@ def run(work: Path, classes: Path) -> None:
         "public static int pingMissLimit() { return limit; }",
     ).replace("key == 149 || key == 128", "key == 149 || (key == 128 && keepalive)")
     stubs["jimm/ConnLog.java"] = """package jimm;
-public class ConnLog {
- public static String last;
- public static void note(String text) { last=text; }
+public class ConnLog { public static void note(String text) {} }
+"""
+    stubs["jimm/Threads.java"] = """package jimm;
+public class Threads {
+ public static volatile int retries;
+ public static void cancelReconnect() {}
+ public static synchronized void reconnect() { retries++; }
+ public static synchronized void reconnect(long delay) { retries++; }
 }
 """
-    stubs["jimm/JimmException.java"] = """package jimm;
-public class JimmException extends Exception {
- public static final int ICQ_MAIN=2001,ICQ_BART=2002,ICQ_PEER=2003;
- public static int errors;
- private int code,type; private boolean critical;
- public JimmException(int c,int ext){code=c;critical=true;}
- public JimmException(int c,int ext,int t){code=c;type=t;critical=t==ICQ_MAIN;}
- public JimmException(int c,int ext,boolean show){code=c;}
- public int getErrCode(){return code;}
- public String getFullErrCode(){return "#"+code;}
- public int getTypeNetwork(){return type;}
- public boolean isCritical(){return critical;}
- public boolean isDisplayMsg(){return true;}
- public static String getErrDesc(int code,int ext){return "error";}
- public static javax.microedition.lcdui.Alert handleException(JimmException error){
-  if(error.code!=120 || !error.critical || error.type!=ICQ_MAIN)
-   throw new AssertionError("wrong watchdog error");
-  errors++; jimm.comm.Icq.disconnect(true); return null;
- }
+    stubs["jimm/ContactList.java"] = """package jimm;
+public class ContactList {
+ public static void playSoundNotification(int type) {}
+ public static void setStatusesOffline() {}
+}
+"""
+    stubs["jimm/JimmUI.java"] = stubs["jimm/JimmUI.java"].replace(
+        "public class JimmUI {", "public class JimmUI { public static javax.microedition.lcdui.Image statusOfflineImg;"
+    )
+    stubs["jimm/SplashCanvas.java"] = """package jimm;
+public class SplashCanvas {
+ public static volatile String error;
+ public static void resetLastTask() {}
+ public static void setStatusToDraw(javax.microedition.lcdui.Image image) {}
+ public static void setErrFlag(boolean flag) {}
+ public static void setLastErrCode(String text) { error = text; }
+}
+"""
+    stubs["jimm/comm/connections/SOCKETConnection.java"] = """package jimm.comm.connections;
+public class SOCKETConnection extends jimm.comm.ClientPingTest.Socket {
+ public SOCKETConnection() {}
+ public SOCKETConnection(int type) { typeNetwork=type; }
 }
 """
     cp = os.pathsep.join(str(p) for p in [classes, *sorted((work / "wtk/lib").glob("*.jar"))])
@@ -63,7 +70,7 @@ public class JimmException extends Exception {
         subprocess.run([str(work / "jdk/bin/javac"), "-encoding", "UTF-8", "-cp", cp,
                         "-d", str(target), *sources, str(ROOT / "tests/java/ClientPingTest.java")], check=True)
         subprocess.run([str(work / "jdk/bin/java"), "-cp", str(target) + os.pathsep + cp,
-                        "ClientPingTest"], check=True, timeout=30)
+                        "jimm.comm.ClientPingTest"], check=True, timeout=30)
 
 
 if __name__ == "__main__":
