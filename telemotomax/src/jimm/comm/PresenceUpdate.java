@@ -8,6 +8,27 @@ import jimm.JimmException;
 public final class PresenceUpdate {
     private static JimmException invalid() { return new JimmException(133, 4, false); }
 
+    //#sijapp cond.if target!="DEFAULT" & modules_AVATARS="true"#
+    private static final byte[] NO_AVATAR = new byte[16];
+    //#sijapp cond.end#
+
+    private static ContactItem contact(byte[] data, int start, int length) {
+        // Bridge UINs fit in nine decimal digits. Avoid allocating and decoding
+        // a String just to parse it back to the number in the roster index.
+        if (length > 0 && length <= 9) {
+            int number = 0;
+            int end = start + length;
+            int i = start;
+            for (; i < end; i++) {
+                int digit = data[i] - '0';
+                if (digit < 0 || digit > 9) break;
+                number = number * 10 + digit;
+            }
+            if (i == end) return ContactList.getItembyUIN(number);
+        }
+        return ContactList.getItembyUIN(Util.byteArrayToString(data, start, length));
+    }
+
     public static void apply(byte[] data, boolean arrived) throws JimmException {
         boolean batch = false;
         try {
@@ -16,14 +37,13 @@ public final class PresenceUpdate {
                 int nameLength = Util.getByte(data, offset);
                 int marker = offset + 1 + nameLength;
                 if (data.length - marker < 4) throw invalid();
-                String uin = Util.byteArrayToString(data, offset + 1, nameLength);
                 int count = Util.getWord(data, marker + 2);
                 marker += 4;
                 int status = arrived ? ContactList.STATUS_ONLINE : ContactList.STATUS_OFFLINE;
                 int signon = -1, online = -1, idle = -1, regdate = -1;
                 int capsOffset = 0, capsLength = 0, shortOffset = 0, shortLength = 0;
                 //#sijapp cond.if target!="DEFAULT" & modules_AVATARS="true"#
-                byte[] hash = arrived ? new byte[16] : null;
+                byte[] hash = arrived ? NO_AVATAR : null;
                 //#sijapp cond.end#
                 for (int i = 0; i < count; i++) {
                     if (data.length - marker < 4) throw invalid();
@@ -46,8 +66,10 @@ public final class PresenceUpdate {
                             part += 4;
                             if (size > end - part) throw invalid();
                             //#sijapp cond.if target!="DEFAULT" & modules_AVATARS="true"#
-                            if (arrived && id == 1 && flags == 1)
+                            if (arrived && id == 1 && flags == 1 && size != 0) {
+                                if (hash == NO_AVATAR) hash = new byte[16];
                                 System.arraycopy(data, part, hash, 0, Math.min(size, 16));
+                            }
                             //#sijapp cond.end#
                             part += size;
                         }
@@ -67,7 +89,7 @@ public final class PresenceUpdate {
                     batch = true;
                 }
                 if (arrived) {
-                    ContactItem item = ContactList.getItembyUIN(uin);
+                    ContactItem item = contact(data, offset + 1, nameLength);
                     if (item != null)
                         Icq.parseCapabilities(item, data, capsOffset, capsLength, shortOffset, shortLength);
                     ContactList.updatePresence(item, status, signon, online, idle, regdate
@@ -75,7 +97,8 @@ public final class PresenceUpdate {
                         , hash
                         //#sijapp cond.end#
                     );
-                } else ContactList.update(uin, ContactList.STATUS_OFFLINE);
+                } else ContactList.update(Util.byteArrayToString(data, offset + 1, nameLength),
+                        ContactList.STATUS_OFFLINE);
                 offset = marker;
             }
         } finally {

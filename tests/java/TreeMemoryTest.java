@@ -35,7 +35,7 @@ public final class TreeMemoryTest {
             if(!baseline)check(backing==root.items,"sorting replaces the group's container");
         }
         TreeNode root=new TreeNode(null);for(int i=0;i<97;i++)root.addItem(new TreeNode(Integer.valueOf(i)));
-        TreeNode leaf=new TreeNode(null),empty=new TreeNode(null);empty.items=new Vector();
+        TreeNode leaf=new TreeNode(null),empty=new TreeNode(null);empty.addItem(leaf);empty.removeItem(0);
         for(int i=0;i<64;i++){root.sort(compare);leaf.sort(compare);empty.sort(compare);}
         compare.comparisons=0;long before=bytes();
         for(int i=0;i<ROUNDS;i++){root.sort(compare);leaf.sort(compare);empty.sort(compare);sink=root;}

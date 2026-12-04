@@ -194,6 +194,9 @@ public class MainThread implements Runnable
 			{
 				e.printStackTrace();
 			}
+			// A single bridge presence packet can update 20 contacts and sort
+			// their groups. Give MIDP a turn for key events before the next one.
+			if (mode == TYPE_PRESENCE_ONLINE || mode == TYPE_PRESENCE_OFFLINE) break;
 		}
 		boolean more;
 		synchronized (taskData)

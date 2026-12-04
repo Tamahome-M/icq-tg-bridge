@@ -33,7 +33,17 @@ public class TreeNode
 {
 	private Object data = null;
 
-	protected Vector items = null;
+	static final class Children extends Vector
+	{
+		synchronized void moveEarlier(int from, int to)
+		{
+			Object child = elementAt(from);
+			System.arraycopy(elementData, to, elementData, to + 1, from - to);
+			elementData[to] = child;
+		}
+	}
+
+	protected Children items = null;
 
 	protected boolean expanded = false;
 
@@ -89,7 +99,7 @@ public class TreeNode
 	protected TreeNode addItem(TreeNode newItem)
 	{
 		if (items == null)
-			items = new Vector();
+			items = new Children();
 		items.addElement(newItem);
 		return newItem;
 	}
@@ -97,7 +107,7 @@ public class TreeNode
 	protected void insertChild(TreeNode element, int index)
 	{
 		if (items == null)
-			items = new Vector();
+			items = new Children();
 		items.insertElementAt(element, index);
 	}
 
@@ -134,8 +144,7 @@ public class TreeNode
 				if (comparer.vtCompareNodes(node, elementAt(middle)) < 0) high = middle;
 				else low = middle + 1;
 			}
-			for (int j = i; j > low; j--) items.setElementAt(elementAt(j - 1), j);
-			items.setElementAt(node, low);
+			items.moveEarlier(i, low);
 		}
 	}
 
