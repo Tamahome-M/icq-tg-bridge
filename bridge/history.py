@@ -13,21 +13,54 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from dataclasses import dataclass
 from typing import NamedTuple
 
 PREFIX = "!"
-MAX_ALBUM_PHOTOS = 10  # Telegram media group limit
+MAX_ALBUM_PHOTOS = 10  # photo tokens in one TeleMotoMax record
+_PHOTO_IDENT = re.compile(r"([0-9]{1,20})(?:/(-?[0-9]{1,20}))?")
 
 
 def album_members(attach: str) -> tuple[str, ...]:
-    """Individual photo descriptors for a persisted Telegram album."""
+    """Telegram/Codex list message IDs. MAX lists photos of a single message."""
     if not attach.startswith("album:"):
         return ()
     ids = attach[6:].split(",")
-    if not 2 <= len(ids) <= MAX_ALBUM_PHOTOS or not all(i.isascii() and i.isdecimal() for i in ids):
+    if len(ids) < 2 or not all(_PHOTO_IDENT.fullmatch(i) for i in ids):
+        return ()
+    parent, sep, _ = ids[0].partition("/")
+    if sep:
+        if not all(i.startswith(parent + "/") for i in ids):
+            return ()
+    elif len(ids) > MAX_ALBUM_PHOTOS or any("/" in i for i in ids):
         return ()
     return tuple("photo:" + i for i in ids)
+
+
+def photo_ids(ident: str) -> tuple[int, int | None] | None:
+    """Message ID and optional MAX photo ID for the on-demand download."""
+    match = _PHOTO_IDENT.fullmatch(ident)
+    if match is None:
+        return None
+    parent, photo = match.groups()
+    return int(parent), int(photo) if photo is not None else None
+
+
+def photo_quote_source(member: str, continuation: bool = False) -> int | str:
+    """A MAX continuation needs a distinct phone reference to the same message."""
+    ident = member[6:]
+    parent, sep, _ = ident.partition("/")
+    return ident if continuation and sep else int(parent)
+
+
+def album_parts(members: tuple[str, ...], limit: int) -> list[str]:
+    """Split one source post into attachments this phone can display."""
+    parts = []
+    for start in range(0, len(members), limit):
+        group = members[start:start + limit]
+        parts.append(group[0] if len(group) == 1 else "album:" + ",".join(m[6:] for m in group))
+    return parts
 
 
 class HistoryLoadError(Exception):
@@ -67,11 +100,12 @@ class HistoryItem:
 
 class SentMessage(int):
     """Read/receipt marker compatible with int, plus the source network's ID."""
-    def __new__(cls, receipt: int, message_id: int | str, text: str = "", kind: str = ""):
+    def __new__(cls, receipt: int, message_id: int | str, text: str = "", kind: str = "", attach: str = ""):
         result = super().__new__(cls, receipt)
         result.message_id = message_id
         result.text = text
         result.kind = kind
+        result.attach = attach
         return result
 
 

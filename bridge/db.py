@@ -13,6 +13,7 @@ from dataclasses import dataclass
 # и заведомо выше UIN владельца из конфига.
 UIN_BASE = 1000000
 PROCESSED_PER_CHAT = 2000       # память о повторах событий и граничной секунде догрузки
+MAX_ALIAS_FLOOR = 2**64 - 2**32  # MAX album part references count down from uint64 max
 
 
 def limit_contacts(contacts: list["Contact"], limit: int, background: tuple[str, ...] = (),
@@ -394,30 +395,61 @@ class Storage:
             source = str(uuid.UUID(str(message_id)))
         except (ValueError, AttributeError):
             return 0
-        row = self.conn.execute("SELECT ref FROM quote_sources WHERE uin=? AND message_id=?",
-                                (uin, source)).fetchone()
-        if row:
-            return row["ref"]
-        # Never recycle an expired reference: an old phone selection must
-        # fail rather than silently point at a newer message with the same
-        # leading UUID bits. The sequence also survives a bridge restart.
-        value = int(self.get_meta("quote_ref_sequence", "0")) + 1
-        while self.conn.execute("SELECT 1 FROM quote_sources WHERE uin=? AND ref=?", (uin, value)).fetchone():
-            value += 1
-        if value >= 2**63:
-            return 0
-        self.set_meta("quote_ref_sequence", str(value))
-        self.conn.execute("INSERT INTO quote_sources (uin, ref, message_id) VALUES (?, ?, ?)",
-                          (uin, value, source))
-        self.conn.execute("DELETE FROM quote_sources WHERE uin=? AND rowid NOT IN "
-                          "(SELECT rowid FROM quote_sources WHERE uin=? ORDER BY rowid DESC LIMIT ?)",
-                          (uin, uin, PROCESSED_PER_CHAT))
-        return value
+        return self.mapped_quote_reference(uin, source)
+
+    def mapped_quote_reference(self, uin: int, source: str, *, upper: bool = False) -> int:
+        """Map a source key to a stable wire ID. Negative SQLite IDs use its upper half."""
+        with self._message_transaction():
+            row = self.conn.execute("SELECT ref FROM quote_sources WHERE uin=? AND message_id=?",
+                                    (uin, source)).fetchone()
+            if row:
+                return row["ref"] % (2**64)
+            # Never recycle an expired reference: an old phone selection must
+            # fail rather than silently point at a newer message with the same
+            # leading UUID bits. The sequence also survives a bridge restart.
+            sequence = f"max_photo_ref_sequence:{uin}" if upper else "quote_ref_sequence"
+            value = int(self.get_meta(sequence, "0")) + 1
+            maximum = 2**64 - MAX_ALIAS_FLOOR if upper else 2**63 - 1
+            sign = -1 if upper else 1
+            while value <= maximum and self.conn.execute(
+                    "SELECT 1 FROM quote_sources WHERE uin=? AND ref=?", (uin, sign * value)).fetchone():
+                value += 1
+            if value > maximum:
+                return 0
+            self.set_meta(sequence, str(value))
+            ref = sign * value
+            self.conn.execute("INSERT INTO quote_sources (uin, ref, message_id) VALUES (?, ?, ?)",
+                              (uin, ref, source))
+            self.conn.execute("DELETE FROM quote_sources WHERE uin=? AND rowid NOT IN "
+                              "(SELECT rowid FROM quote_sources WHERE uin=? ORDER BY rowid DESC LIMIT ?)",
+                              (uin, uin, PROCESSED_PER_CHAT))
+            return ref % (2**64)
 
     def quote_source(self, uin: int, reference: int) -> str | None:
+        if not 0 < reference < 2**64:
+            return None
+        if reference >= 2**63:
+            reference -= 2**64
         row = self.conn.execute("SELECT message_id FROM quote_sources WHERE uin=? AND ref=?",
                                 (uin, reference)).fetchone()
         return row["message_id"] if row else None
+
+    def max_quote_source(self, uin: int, reference: int) -> int | None:
+        if not 0 < reference < 2**64:
+            return None
+        if reference < MAX_ALIAS_FLOOR:
+            return reference
+        source = self.quote_source(uin, reference)
+        if source is not None:
+            parent = source.partition("/")[0]
+            if not parent.isascii() or not parent.isdecimal() or len(parent) > 20:
+                return None
+            value = int(parent)
+            return value if 0 < value < 2**64 else None
+        # Before album aliases all MAX IDs were used directly. Preserve old
+        # references unless this bridge has already issued (and evicted) one.
+        issued = int(self.get_meta(f"max_photo_ref_sequence:{uin}", "0"))
+        return reference if 2**64 - reference > issued else None
 
     def message_processed(self, uin: int, message_id: int | str) -> bool:
         return bool(message_id) and self.conn.execute(

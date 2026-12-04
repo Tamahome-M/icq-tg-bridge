@@ -169,12 +169,14 @@ async def main():
             opened = await request_open()
         assert opened[:2] == (C.SSBI, 1) and opened[3]["request_id"] == 88
         assert Reader(opened[2][2:]).tlvs().get(C.TLV_TMM_ERROR_TEXT).decode() == reason
-        assert not replies, "failed opening invents a last/empty message"
+        assert not replies and not bridge.storage.peek_pending(), "failed opening invents a last/empty message"
         transport.fail_interactive = False
         opened = await request_open()
         assert opened[:2] == (C.SSBI, C.SSBI_ICQ_REPLY) and opened[2][-3:] == b"\x00\x01\x00"
-        assert replies[-1].endswith("Сообщение 45"), "opening after failure lost the last message"
-        before = list(replies)
+        pending = bridge.storage.peek_pending()
+        preview, = pending
+        assert preview[1] == uin and preview[2].endswith("Сообщение 45")
+        assert bridge.storage.pending_message_id(preview[0]) == "10045"
         bridge._running = True
         bridge._network_ready = {"telegram"}
         with CHECK.assertLogs(level="WARNING"):
@@ -183,7 +185,7 @@ async def main():
         for packet in (unavailable, unopened):
             assert packet[:2] == (C.SSBI, 1)
             assert "Нет подключения к MAX" in Reader(packet[2][2:]).tlvs().get(C.TLV_TMM_ERROR_TEXT).decode()
-        assert replies == before, "unavailable network produces a fake preview"
+        assert not replies and bridge.storage.peek_pending() == pending, "unavailable network produces a fake preview"
         bridge._running = False
         transport.fail_interactive = True
         print("PASS: open chat errors reply with request ID/reason, retry returns real last message; unavailable network stays distinct from empty history")

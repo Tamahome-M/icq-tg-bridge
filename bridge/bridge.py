@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack
+from dataclasses import replace
 import logging
 import os
 import sqlite3
@@ -28,7 +29,7 @@ from .render import Item, RenderStore, Transcoder
 from .videos import VideoSpec, VideoStore
 from .webserver import PhotoServer
 from .config import Config
-from .db import Contact, Storage, limit_contacts
+from .db import Contact, MAX_ALIAS_FLOOR, Storage, limit_contacts
 from .oscar import const as C
 from .oscar.server import OscarServer
 from .tg.client import GENERAL_TOPIC, KIND_TITLES, TelegramSide
@@ -105,7 +106,7 @@ class Bridge:
                                  self.chat_list, self.open_chat, self.group_paths,
                                  video_link=self.video_link, on_quote=self.on_phone_quote,
                                  quote_supported=self.quote_supported,
-                                 quote_reference=self.storage.quote_reference,
+                                 quote_reference=self.quote_reference,
                                  on_quiet_chats=self.on_phone_quiet_chats, phonebook=self.phonebook)
         # Любую сеть можно выключить с телефона (настройки сетей в
         # TeleMotoMax): выбор запоминается в базе и действует и после
@@ -710,15 +711,21 @@ class Bridge:
         ничего не стоит, а сам снимок — трафик на GPRS."""
         contact = self.storage.contact_by_uin(uin)
         kind, _, ident = attach.partition(":")
-        if contact is None or kind not in ("photo", "video") or not ident.isdigit():
+        ids = history.photo_ids(ident)
+        if contact is None or kind not in ("photo", "video") or ids is None:
             return None
-        if contact.peer_id == CODEX_PEER and self.codex_history is not None:
-            raw = self.codex_history.photo(int(ident))
+        message_id, photo_id = ids
+        if photo_id is not None:
+            if kind != "photo" or not is_max_peer(contact.peer_id) or self.max is None:
+                return None
+            raw = await self.max.photo_bytes(contact.peer_id, message_id, photo_id)
+        elif contact.peer_id == CODEX_PEER and self.codex_history is not None:
+            raw = self.codex_history.photo(message_id)
         elif contact.peer_id in BOT_PEERS:
             bot = self.bot_for(contact.peer_id)
-            raw = bot.photo_bytes(int(ident)) if bot else None
+            raw = bot.photo_bytes(message_id) if bot else None
         else:
-            raw = await self.side_for(contact.peer_id).photo_bytes(contact.peer_id, int(ident))
+            raw = await self.side_for(contact.peer_id).photo_bytes(contact.peer_id, message_id)
         if not raw:
             return None
         got = photos.shrink(raw, self.tmm("photo_width"), self.tmm("photo_height"),
@@ -1031,7 +1038,7 @@ class Bridge:
                 line = emoji.to_text(line)
             thread_uin = await self._thread_uin(contact, i.thread) if i.thread else 0
             out.append((line, i.attachment, i.outgoing,
-                        thread_uin, self.storage.quote_reference(uin, i.source_id or i.msg_id)
+                        thread_uin, self.quote_reference(uin, i.source_id or i.msg_id)
                         if self.quote_supported(uin) else 0))
         log.info("история «%s» для TeleMotoMax: %d сообщений%s, с фото %d%s",
                  contact.title, len(items),
@@ -1054,16 +1061,30 @@ class Bridge:
         # На одно сообщение больше, чем нужно: по нему и видно, осталось ли
         # что листать дальше.
         want = min(offset + count + 1, cap)
+        grouped = getattr(self.oscar.session, "photo_albums", True)
         if contact.peer_id == CODEX_PEER:
-            grouped = getattr(self.oscar.session, "photo_albums", True)
             items = self.codex_history.history(want, grouped) if self.codex_history else []
         else:
             side = self.side_for(contact.peer_id)
             options = {}
-            session = self.oscar.session
-            if side is self.telegram and session and not getattr(session, "photo_albums", True):
+            if side is self.telegram and not grouped:
                 options["group_photos"] = False  # this phone counts individual photos in its offset
             items = await side.history(contact.peer_id, want, None, cap, contact.topic_id, **options)
+            if side is self.max:
+                # A MAX message can fill several phone rows. Apply the phone's
+                # offset to those rows while keeping their shared upstream ID.
+                limit = history.MAX_ALBUM_PHOTOS if grouped else 1
+                rows = []
+                for item in items:
+                    members = history.album_members(item.attach)
+                    if len(members) > limit:
+                        for i, part in enumerate(history.album_parts(members, limit)):
+                            source = history.photo_quote_source(members[i * limit], continuation=i > 0)
+                            rows.append(replace(item, attach=part, source_id=str(source),
+                                                text=item.text if i == 0 else "[фото]"))
+                    else:
+                        rows.append(item)
+                items = rows[-want:]
         # items идут от старых к новым: нужное окно — то, что старее уже
         # показанных, и не длиннее пачки.
         end = max(0, len(items) - offset)
@@ -1534,6 +1555,19 @@ class Bridge:
         return bool(contact and contact.peer_id != ASSISTANT_PEER
                     and (contact.peer_id != CODEX_PEER or self.codex_history is not None))
 
+    def quote_reference(self, uin: int, source: int | str) -> int:
+        ref = self.storage.quote_reference(uin, source)
+        if ref < MAX_ALIAS_FLOOR and not (isinstance(source, str) and "/" in source):
+            return ref
+        contact = self.storage.contact_by_uin(uin)
+        if contact and is_max_peer(contact.peer_id):
+            ids = history.photo_ids(str(source))
+            if ids and 0 < ids[0] < 2**64:
+                parent, photo = ids
+                key = str(parent) if photo is None else f"{parent}/{photo}"
+                return self.storage.mapped_quote_reference(uin, key, upper=True)
+        return ref
+
     async def on_phone_quote(self, target_uin: int, source_uin: int, message_id: int) -> str:
         target = self.storage.contact_by_uin(target_uin)
         source = self.storage.contact_by_uin(source_uin)
@@ -1563,7 +1597,9 @@ class Bridge:
                 return
             ident = getattr(sent, "message_id", sent)
             number = message_number(ident) if target_network == "express" else ident
-            attach = f"{kind}:{number}" if kind in ("photo", "video", "voice", "file") else ""
+            attach = getattr(sent, "attach", "")
+            if not attach and kind in ("photo", "video", "voice", "file"):
+                attach = f"{kind}:{number}"
             try:
                 await self.oscar.deliver(target.uin, text, forced=True, message_id=ident, attach=attach, outgoing=True)
             except sqlite3.Error:
@@ -1571,10 +1607,12 @@ class Bridge:
                 log.exception("цитата отправлена в «%s», копию не удалось записать в очередь", target.title)
 
         try:
-            if source_network == "express":
+            if source_network == "max":
+                message_id = self.storage.max_quote_source(source_uin, message_id)
+            elif source_network == "express":
                 message_id = self.storage.quote_source(source_uin, message_id)
-                if not message_id:
-                    return "Ссылка на сообщение устарела. Обновите историю исходного чата."
+            if not message_id:
+                return "Ссылка на сообщение устарела. Обновите историю исходного чата."
             if source_network == target_network and not to_codex:
                 if source_network == "express":
                     sent = await source_side.quote(target.peer_id, source.peer_id, message_id,
