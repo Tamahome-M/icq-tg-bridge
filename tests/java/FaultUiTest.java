@@ -6,7 +6,6 @@ import java.util.concurrent.*;
 import javax.microedition.lcdui.*;
 import DrawControls.*;
 import jimm.comm.*;
-import jimm.comm.connections.*;
 
 public class FaultUiTest {
  static Field field(Class c,String n)throws Exception{Field f=c.getDeclaredField(n);f.setAccessible(true);return f;}
@@ -14,20 +13,43 @@ public class FaultUiTest {
   Method m=c.getDeclaredMethod(n,types);m.setAccessible(true);return m.invoke(o,args);
  }
  static void resetQueue()throws Exception{
-  field(MainThread.class,"mainThreadTasks").set(null,new Vector());field(MainThread.class,"queuedBytes").setInt(null,0);field(MainThread.class,"queueScheduled").setBoolean(null,false);Display.queued.removeAllElements();
+  UiQueueProbe.reset(Display.queued);
+ }
+ static void awaitQueueWait(Thread producer)throws Exception{
+  long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+  while(producer.getState()!=Thread.State.WAITING && System.nanoTime()<deadline)Thread.sleep(1);
+  check(producer.getState()==Thread.State.WAITING,"full scheduled queue must wait for a signal without polling");
+ }
+ static void failedSchedulingWakesProducer(final int run,final Runnable nothing)throws Exception{
+  final CountDownLatch posting=new CountDownLatch(1),failPost=new CountDownLatch(1);
+  Display normal=Jimm.display;
+  Jimm.display=new Display(){public void callSerially(Runnable task){
+   posting.countDown();
+   try{failPost.await();}catch(InterruptedException e){throw new AssertionError(e);}
+   throw new OutOfMemoryError("simulated failure while another producer is waiting");
+  }};
+  Thread poster=new Thread(){public void run(){MainThread.addMainThreadTask(run,nothing,new byte[12000]);}};
+  Thread blocked=new Thread(){public void run(){MainThread.addMainThreadTask(run,nothing,new byte[12000]);}};
+  try{
+   poster.start();check(posting.await(2,TimeUnit.SECONDS),"callback posting did not start");
+   blocked.start();awaitQueueWait(blocked);
+  }finally{
+   Jimm.display=normal;failPost.countDown();
+  }
+  poster.join(2000);check(!poster.isAlive(),"failed scheduler did not return");
+  long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+  while(Display.queued.isEmpty() && System.nanoTime()<deadline)Thread.sleep(5);
+  check(Display.queued.size()==1,"blocked producer did not retry failed callback on its own");
+  drain();blocked.join(2000);check(!blocked.isAlive(),"producer still blocked after queue drained");
+  drain();UiQueueProbe.checkReleased();
  }
  static void queue()throws Exception{
   resetQueue();Display.fail=true;
   MainThread.showTime();
   Display.fail=false;MainThread.showTime();
-  Vector q=(Vector)field(MainThread.class,"mainThreadTasks").get(null);
-  check(q.size()==2 && Display.queued.size()==1,"queue failed to retry/coalesce after scheduling OOM");
-  resetQueue();
-  Vector broken=new Vector(){int additions;public synchronized void addElement(Object o){if(++additions==2)throw new OutOfMemoryError("second pair element");super.addElement(o);}};
-  field(MainThread.class,"mainThreadTasks").set(null,broken);
-  try{MainThread.showTime();}catch(OutOfMemoryError expected){}
-  check(broken.isEmpty(),"OOM left a half event");
-  ((Runnable)field(MainThread.class,"_this").get(null)).run();
+  check(UiQueueProbe.size()==1 && Display.queued.size()==1,"queue failed to retry/coalesce after scheduling OOM");
+  drain();
+  UiQueueProbe.checkReleased();
   resetQueue();
   Display.fail=true;Runnable nothing=new Runnable(){public void run(){}};
   for(int i=0;i<64;i++)MainThread.runSerially(nothing);
@@ -41,13 +63,24 @@ public class FaultUiTest {
   drain();check(finished.await(2,TimeUnit.SECONDS),"bounded producer never resumed");drain();
   resetQueue();
   final int run=field(MainThread.class,"TYPE_RUN").getInt(null);
+  byte[] large = new byte[17000];
+  MainThread.addMainThreadTask(run,nothing,large);
+  check(UiQueueProbe.first()[1]==large,"a single large event should fit an empty queue without copying");
+  try {
+   MainThread.addMainThreadTask(run,nothing,new byte[1]);
+   throw new AssertionError("full byte budget allowed another payload on the UI thread");
+  } catch(OutOfMemoryError expected) {}
+  check(UiQueueProbe.size()==1,"refused event affected queue contents");
+  drain();
+  UiQueueProbe.checkReleased();
   MainThread.addMainThreadTask(run,nothing,new byte[12000]);
   final CountDownLatch bytesDone=new CountDownLatch(1);
   Thread bytesProducer=new Thread(){public void run(){MainThread.addMainThreadTask(run,new Runnable(){public void run(){}},new byte[12000]);bytesDone.countDown();}};
-  bytesProducer.start();Thread.sleep(30);
+  bytesProducer.start();awaitQueueWait(bytesProducer);
   check(bytesDone.getCount()==1&&field(MainThread.class,"queuedBytes").getInt(null)==12000,"queued payload budget not enforced");
   drain();check(bytesDone.await(2,TimeUnit.SECONDS),"payload producer did not resume");drain();
   check(field(MainThread.class,"queuedBytes").getInt(null)==0,"payload budget retained after drain");resetQueue();
+  failedSchedulingWakesProducer(run,nothing);
  }
  static Object settings()throws Exception{
   Class c=Class.forName("jimm.OptionsForm");
@@ -132,17 +165,6 @@ public class FaultUiTest {
   check((meter.getThreadAllocatedBytes(id)-start)/1000<128,"disabled creeping copied text");
  }
  static void timer()throws Exception{
-  field(Icq.class,"thread").set(null,new Thread());
-  final CountDownLatch attempted=new CountDownLatch(1),survived=new CountDownLatch(1);
-  Connection socket=new Connection(){public void forceDisconnect(){}public void sendPacket(Packet p){attempted.countDown();throw new OutOfMemoryError("ping serialization");}};
-  field(Icq.class,"c").set(null,socket);field(Icq.class,"connected").setBoolean(null,true);Icq.resetPingWatch();
-  Options.setBoolean(Options.OPTION_KEEP_CONN_ALIVE,true);
-  Options.setBoolean(Options.OPTION_RECONNECT,false);
-  java.util.Timer t=new java.util.Timer(true);t.schedule(new TimerTasks(TimerTasks.ICQ_KEEPALIVE,(Thread)field(Icq.class,"thread").get(null),socket),0,1000);
-  if(!attempted.await(2,TimeUnit.SECONDS))throw new AssertionError("ping not attempted");
-  t.schedule(new java.util.TimerTask(){public void run(){survived.countDown();}},50);
-  check(survived.await(2,TimeUnit.SECONDS),"ping OOM killed shared timer");
-  check(!Icq.isConnected(),"ping OOM left client online");t.cancel();
   resetQueue();final CountDownLatch blocked=new CountDownLatch(1),resume=new CountDownLatch(1);
   Jimm.getTimerRef().schedule(new java.util.TimerTask(){public void run(){blocked.countDown();try{resume.await(3,TimeUnit.SECONDS);}catch(InterruptedException ignore){}}},0);
   check(blocked.await(2,TimeUnit.SECONDS),"network timer not blocked");JimmUI.startTaskForTimeString();

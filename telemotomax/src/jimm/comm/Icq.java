@@ -59,7 +59,7 @@ public class Icq implements Runnable
 			(byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x01 };
 	
 	// Current state
-	static private boolean connected = false;
+	static private volatile boolean connected = false;
 
 	static private boolean disconnected = false;
 
@@ -91,47 +91,167 @@ public class Icq implements Runnable
 	// жив, клиент считает себя в сети, а мост давно закрыл сессию. Мост
 	// отвечает на каждый наш keepalive, поэтому молчание в ответ на
 	// несколько пингов подряд — верный признак, что канала больше нет.
-	static private long lastServerData;
-	static private long lastPingAt;
-	static private int pingMisses;
+	// Keepalive state shares the wait/notify lock with the dispatch loop. The
+	// timer never takes the ICQ lifecycle mutex, which may be held during close.
+	private static volatile boolean pingPending;
+	private static boolean pingFailed, pingWriting;
+	private static long pingNotBefore, lastPingAt, pingInterval;
+	private static int pingFrames, pingMisses;
 
-	/** Сколько пингов подряд остались без единого байта в ответ. */
-	static public synchronized int getPingMisses()
+	/** Incoming complete frames also count when the dispatch loop is busy. */
+	public static int getUnansweredPings(Thread owner, Connection connection)
 	{
-		return pingMisses;
+		synchronized (wait)
+		{
+			if (!isCurrentConnection(owner, connection) || !connected) return 0;
+			if (connection.getReceivedFrameCount() != pingFrames) pingMisses = 0;
+			return pingMisses;
+		}
 	}
 
-	static public synchronized void noteServerData()
+	public static void resetPingWatch()
 	{
-		lastServerData = System.currentTimeMillis();
-		pingMisses = 0;
+		synchronized (wait)
+		{
+			pingPending = pingFailed = pingWriting = false;
+			pingNotBefore = lastPingAt = 0;
+			pingFrames = pingMisses = 0;
+			pingInterval = Options.keepAliveMillis();
+		}
 	}
 
-	static public synchronized void notePingSent()
+	/** Only the timer checks stalled writes, as the ICQ thread may be inside one. */
+	public static void keepAliveTick(Thread owner, Connection connection, long now)
 	{
-		long now = System.currentTimeMillis();
-		if (lastPingAt != 0 && lastServerData < lastPingAt) pingMisses++;
-		else pingMisses = 0;
-		lastPingAt = now;
+		int limit = Options.pingMissLimit();
+		boolean stalled;
+		synchronized (wait)
+		{
+			if (!isCurrentConnection(owner, connection) || !connected || pingFailed) return;
+			if (!Options.getBoolean(Options.OPTION_KEEP_CONN_ALIVE))
+			{
+				pingPending = false;
+				lastPingAt = 0;
+				pingMisses = 0;
+				return;
+			}
+			long started = connection.getWriteStartedAt();
+			long timeout = pingInterval * limit;
+			stalled = started != 0 && now - started >= timeout;
+			if (!stalled)
+			{
+				// Any complete frame on the main socket proves it is alive, even
+				// when the UI has stopped the dispatch loop processing input.
+				int unanswered = getUnansweredPings(owner, connection);
+				// A delayed send may have finished shortly before this tick.
+				// Do not immediately send a second ping or charge a missed reply.
+				if (lastPingAt > now) lastPingAt = now; // wall clock stepped back
+				long remaining = lastPingAt == 0 ? 0 : lastPingAt + pingInterval - now;
+				if (unanswered < limit || remaining > 0)
+				{
+					if (!pingWriting)
+					{
+						pingPending = true;
+						pingNotBefore = remaining > 0 ? lastPingAt + pingInterval : 0;
+						wait.notifyAll();
+					}
+					return;
+				}
+			}
+			pingFailed = true;
+			pingPending = false;
+		}
+		recoverPing(owner, connection, stalled, limit);
 	}
 
-	static public synchronized void notePingSent(Thread owner, Connection connection)
+	private static void recoverPing(final Thread owner, final Connection connection,
+			final boolean stalled, final int limit)
 	{
-		if (isCurrentConnection(owner, connection) && connected) notePingSent();
+		// Closing a stream and posting the disconnect notification may block.
+		// Only an expired session needs this worker.
+		try
+		{
+			new Thread(new Runnable() {
+				public void run()
+				{
+					if (!isCurrentConnection(owner, connection)) return;
+					try
+					{
+						jimm.ConnLog.note(stalled ? "зависла запись в сокет — обрыв"
+								: "нет ответа на " + limit + " пингов — обрыв");
+						JimmException.handleConnectionError(new JimmException(120, 3,
+								JimmException.ICQ_MAIN), owner, connection);
+					}
+					finally { retryPingRecovery(owner, connection); }
+				}
+			}).start();
+		}
+		catch (OutOfMemoryError exhausted)
+		{
+			// Leave the existing timer alive for another attempt after GC.
+			retryPingRecovery(owner, connection);
+		}
 	}
 
-	/** Вызывается перед следующим пингом, когда на предыдущий уже ждали интервал. */
-	static public synchronized int getUnansweredPings(Thread owner, Connection connection)
+	private static void retryPingRecovery(Thread owner, Connection connection)
 	{
-		if (!isCurrentConnection(owner, connection) || !connected) return 0;
-		return lastPingAt != 0 && lastServerData < lastPingAt ? pingMisses + 1 : 0;
+		// An allocation failure before logical detach must not disable the next tick.
+		synchronized (wait) { if (isCurrentConnection(owner, connection)) pingFailed = false; }
 	}
 
-	static public synchronized void resetPingWatch()
+	static void sendPendingPing(Thread owner, Connection connection)
 	{
-		lastServerData = System.currentTimeMillis();
-		lastPingAt = 0;
-		pingMisses = 0;
+		int before, limit;
+		boolean expired;
+		synchronized (wait)
+		{
+			if (!pingPending || !isCurrentConnection(owner, connection)) return;
+			if (!connected)
+			{
+				pingPending = false;
+				return;
+			}
+			long now = System.currentTimeMillis();
+			if (pingNotBefore > now && pingNotBefore - now <= pingInterval) return;
+			pingPending = false;
+			if (!Options.getBoolean(Options.OPTION_KEEP_CONN_ALIVE)) return;
+			before = connection.getReceivedFrameCount();
+			if (before != pingFrames) pingMisses = 0;
+			limit = Options.pingMissLimit();
+			expired = pingMisses >= limit;
+			if (expired) pingFailed = true;
+			else pingWriting = true;
+		}
+		if (expired)
+		{
+			recoverPing(owner, connection, false, limit);
+			return;
+		}
+		try
+		{
+			connection.sendPacket(new Packet(5, new byte[0]));
+			synchronized (wait)
+			{
+				if (!isCurrentConnection(owner, connection) || !connected || pingFailed) return;
+				pingWriting = false;
+				lastPingAt = System.currentTimeMillis();
+				pingFrames = connection.getReceivedFrameCount();
+				pingMisses = before == pingFrames ? pingMisses + 1 : 0;
+			}
+		}
+		catch (Throwable failure)
+		{
+			synchronized (wait)
+			{
+				if (!isCurrentConnection(owner, connection) || pingFailed) return;
+				pingFailed = true;
+				pingWriting = false;
+			}
+			JimmException error = failure instanceof JimmException && ((JimmException)failure).isCritical()
+					? (JimmException)failure
+					: new JimmException(120, 5, JimmException.ICQ_MAIN);
+			JimmException.handleConnectionError(error, owner, connection);
+		}
 	}
 
 	public static int reconnect_attempts;
@@ -158,7 +278,7 @@ public class Icq implements Runnable
 		return thread != null && !connected;
 	}
 
-	public static synchronized boolean isCurrentConnection(Thread owner, Connection connection)
+	public static boolean isCurrentConnection(Thread owner, Connection connection)
 	{
 		return owner != null && owner == thread && connection == c;
 	}
@@ -294,6 +414,13 @@ public class Icq implements Runnable
 	/* Disconnects from the ICQ network */
 	static public synchronized void disconnect(boolean force)
 	{
+		disconnect(force, null);
+	}
+
+	// A timed-out main connection is detached here and physically closed
+	// by its own error handler outside the lifecycle lock.
+	static public synchronized void disconnect(boolean force, Connection deferredClose)
+	{
 		jimm.Threads.cancelReconnect();
 		jimm.NativeQuote.disconnected();
 		if (activeUpload != null) activeUpload.cancel();
@@ -312,7 +439,8 @@ public class Icq implements Runnable
 		// Отключение могло прийти до того, как новый поток создал сокет.
 		if (c == null) return;
 		
-		if (force) c.forceDisconnect();
+		if (c == deferredClose) c.notifyToDisconnect();
+		else if (force) c.forceDisconnect();
 		else c.notifyToDisconnect();
 
 		//#sijapp cond.if modules_TRAFFIC is "true" #
@@ -324,8 +452,8 @@ public class Icq implements Runnable
 		}
 		//#sijapp cond.end#
 
-		/* Reset all contacts offine */
-		MainThread.resetContactsOffline();
+		// The scoped failure handler resets the roster before scheduling its retry.
+		if (c != deferredClose) MainThread.resetContactsOffline();
 		
 		setNotConnected();
 
@@ -975,7 +1103,7 @@ public class Icq implements Runnable
 				cancelKeepAlive();
 				sessionKeepAlive = new TimerTasks(TimerTasks.ICQ_KEEPALIVE, thread, c);
 				keepAliveTimerTask = sessionKeepAlive;
-				long keepAliveInterv = Options.keepAliveMillis();
+				long keepAliveInterv = pingInterval;
 				Jimm.getTimerRef().schedule(sessionKeepAlive, keepAliveInterv,
 						keepAliveInterv);
 			}
@@ -983,6 +1111,8 @@ public class Icq implements Runnable
 			// Abort only in error state
 			while (Icq.thread == thread)
 			{
+				if (pingPending) sendPendingPing(thread, c);
+				if (Icq.thread != thread) break;
 				// Get next action
 				synchronized (this)
 				{
@@ -1059,6 +1189,12 @@ public class Icq implements Runnable
 							if (quiet && Icq.thread == thread)
 							{
 								long delay = nextActionDelay();
+								if (pingPending)
+								{
+									long until = pingNotBefore - System.currentTimeMillis();
+									if (until <= 0 || until > pingInterval) continue;
+									delay = Math.min(delay, until);
+								}
 								if (delay == Long.MAX_VALUE) wait.wait();
 								else wait.wait(delay);
 							}
@@ -1114,6 +1250,8 @@ public class Icq implements Runnable
 				//  #sijapp cond.end#
 				))
 				{
+					if (pingPending) sendPendingPing(thread, c);
+					if (Icq.thread != thread) break;
 					// Try to get packet
 					packet = null;
 					try
@@ -1121,7 +1259,6 @@ public class Icq implements Runnable
 						if (c.available() > 0)
 						{
 							packet = c.getPacket();
-							noteServerData();     // канал жив
 						}
 						//#sijapp cond.if target!="DEFAULT" & modules_AVATARS="true"#
 						else if (biPacketAvailable) packet = bi.getPacket();

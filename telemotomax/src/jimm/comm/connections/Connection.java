@@ -43,6 +43,12 @@ public abstract class Connection implements Runnable
 
 	// Receiver thread
 	protected volatile Thread rcvThread;
+	// Observed by the session watchdog without taking the output or UI locks.
+	protected volatile long writeStartedAt;
+	private volatile int receivedFrames;
+
+	public final long getWriteStartedAt() { return writeStartedAt; }
+	public final int getReceivedFrameCount() { return receivedFrames; }
 
 	// Received packets
 	protected Vector rcvdPackets = new Vector(2);
@@ -75,6 +81,7 @@ public abstract class Connection implements Runnable
 			if (getInputCloseFlag()) return;
 			rcvdPackets.addElement(packet);
 			queuedBytes += packetBytes(packet);
+			if (!(packet instanceof JimmException)) receivedFrames++;
 		}
 	}
 	protected final void clearPackets()

@@ -23,7 +23,6 @@
 
 package jimm;
 
-import java.util.Vector;
 import javax.microedition.lcdui.*;
 
 import DrawControls.VirtualList;
@@ -33,14 +32,18 @@ import jimm.ContactItem;
 
 public class MainThread implements Runnable
 {
-	private static Vector mainThreadTasks = new Vector(16);
 	private static MainThread _this;
 	private static boolean queueScheduled;
 	private static Thread uiThread;
 	private static final int MAX_QUEUED_EVENTS = 64;
 	private static final int MAX_QUEUED_BYTES = 16 * 1024;
+	private static final int SCHEDULE_RETRY_MS = 250;
+	private static long scheduleRetryAt;
+	private static final byte[] taskTypes = new byte[MAX_QUEUED_EVENTS];
+	private static final Object[][] taskData = new Object[MAX_QUEUED_EVENTS][];
+	private static int queueHead, queuedEvents;
 	private static int queuedBytes;
-	private static final Integer[] taskNumbers = new Integer[32];
+	private static int pendingRefreshes;
 	private static long clockMinute = -1;
 
 	final static private int TYPE_ADD_MSG             = 1;
@@ -77,56 +80,52 @@ public class MainThread implements Runnable
 	
 	private static void addMainThreadTask(int taskId, Object[] data)
 	{
+		if (taskId < 0 || taskId > TYPE_ACTIVATE_SCREEN) throw new ArrayIndexOutOfBoundsException();
 		int bytes = payloadBytes(data);
+		// Only clock and caption redraws can share an already queued event.
+		int refresh = (taskId == TYPE_SHOW_TIME || taskId == TYPE_UPDATE_CL_CAPTION) ? 1 << taskId : 0;
 		for (;;)
 		{
 			boolean schedule, accepted = false;
-			synchronized (mainThreadTasks)
+			synchronized (taskData)
 			{
-				// Clock/caption updates describe the latest state, not a history.
-				boolean duplicate = false;
-				if (taskId == TYPE_SHOW_TIME || taskId == TYPE_UPDATE_CL_CAPTION)
-					for (int i = 0; i + 1 < mainThreadTasks.size(); i += 2)
-						if (((Integer)mainThreadTasks.elementAt(i)).intValue() == taskId) duplicate = true;
-				if (duplicate) accepted = true;
+				if ((pendingRefreshes & refresh) != 0) accepted = true;
 				else if (!queueFull(bytes))
 				{
-					int before = mainThreadTasks.size();
-					try
+					int tail = queueHead + queuedEvents;
+					if (tail >= MAX_QUEUED_EVENTS) tail -= MAX_QUEUED_EVENTS;
+					taskTypes[tail] = (byte)taskId;
+					taskData[tail] = data;
+					queuedEvents++;
+					queuedBytes += bytes;
+					pendingRefreshes |= refresh;
+					accepted = true;
+				}
+				else
+				{
+					if (Thread.currentThread() == uiThread) throw new OutOfMemoryError();
+					// A posted callback wakes us when it consumes a slot, even after a long
+					// flip closure. A failed callSerially wakes all waiters to arrange a retry.
+					long delay = queueScheduled ? 0 : scheduleRetryAt - System.currentTimeMillis();
+					if (queueScheduled || (delay > 0 && delay <= SCHEDULE_RETRY_MS))
 					{
-						if (taskNumbers[taskId] == null) taskNumbers[taskId] = new Integer(taskId);
-						mainThreadTasks.ensureCapacity(before + 2);
-						mainThreadTasks.addElement(taskNumbers[taskId]);
-						mainThreadTasks.addElement(data);
-						queuedBytes += bytes;
-						accepted = true;
-					}
-					catch (Error failure)
-					{
-						while (mainThreadTasks.size() > before) mainThreadTasks.removeElementAt(before);
-						throw failure;
+						// Zero waits for a signal. The upper bound tolerates clock changes.
+						try { taskData.wait(delay); } catch (InterruptedException ignore) {}
+						continue;
 					}
 				}
-				else if (Thread.currentThread() == uiThread) throw new OutOfMemoryError();
 				schedule = !queueScheduled;
 				if (schedule) queueScheduled = true;
 			}
 			if (schedule) scheduleQueue();
 			if (accepted) return;
-			// Retry scheduling even when a full queue followed callSerially OOM.
-			// Network producers wait; the UI never waits for itself.
-			synchronized (mainThreadTasks)
-			{
-				if (queueFull(bytes))
-					try { mainThreadTasks.wait(250); } catch (InterruptedException ignore) {}
-			}
 		}
 	}
 
 	private static boolean queueFull(int bytes)
 	{
-		return mainThreadTasks.size() >= MAX_QUEUED_EVENTS * 2
-				|| (bytes > 0 && !mainThreadTasks.isEmpty() && queuedBytes + bytes > MAX_QUEUED_BYTES);
+		return queuedEvents == MAX_QUEUED_EVENTS
+				|| (bytes > 0 && queuedEvents > 0 && queuedBytes + bytes > MAX_QUEUED_BYTES);
 	}
 
 	private static int payloadBytes(Object[] data)
@@ -157,20 +156,15 @@ public class MainThread implements Runnable
 		try { Jimm.display.callSerially(_this); }
 		catch (Throwable failure)
 		{
-			synchronized (mainThreadTasks) { queueScheduled = false; }
-			// Leave accepted events intact; the next clock/network event retries.
+			synchronized (taskData)
+			{
+				queueScheduled = false;
+				scheduleRetryAt = System.currentTimeMillis() + SCHEDULE_RETRY_MS;
+				taskData.notifyAll();
+			}
 		}
 	}
 
-	
-	/* Method run contains operations which have to be synchronized
-	 with main events queue (in main thread)
-	 If you want your code run in main thread, make new constant 
-	 beginning of TYPE_ and write your source to switch block of 
-	 RunnableImpl.run method.
-	 To run you source call RunnableImpl.callSerially()
-	 Note RunnableImpl.callSerially NEVER blocks calling thread */
-	
 	public void run()
 	{
 		uiThread = Thread.currentThread();
@@ -178,20 +172,22 @@ public class MainThread implements Runnable
 		for (int i = 0; i < 16; i++)
 		{
 			int mode;
-			Object[] taskData;
-			synchronized (mainThreadTasks)
+			Object[] data;
+			synchronized (taskData)
 			{
-				if (mainThreadTasks.size() < 2) break;
-				mode = ((Integer)mainThreadTasks.elementAt(0)).intValue();
-				taskData = (Object[])mainThreadTasks.elementAt(1);
-				queuedBytes = Math.max(0, queuedBytes - payloadBytes(taskData));
-				mainThreadTasks.removeElementAt(1);
-				mainThreadTasks.removeElementAt(0);
-				mainThreadTasks.notifyAll();
+				if (queuedEvents == 0) break;
+				mode = taskTypes[queueHead];
+				data = taskData[queueHead];
+				taskData[queueHead] = null;
+				if (++queueHead == MAX_QUEUED_EVENTS) queueHead = 0;
+				queuedEvents--;
+				queuedBytes = Math.max(0, queuedBytes - payloadBytes(data));
+				pendingRefreshes &= ~(1 << mode);
+				taskData.notifyAll();
 			}
 			try
 			{
-				execureTask(mode, taskData);
+				execureTask(mode, data);
 			}
 			catch (OutOfMemoryError e) { System.gc(); }
 			catch (Throwable e)
@@ -200,11 +196,11 @@ public class MainThread implements Runnable
 			}
 		}
 		boolean more;
-		synchronized (mainThreadTasks)
+		synchronized (taskData)
 		{
-			more = !mainThreadTasks.isEmpty();
+			more = queuedEvents > 0;
 			queueScheduled = more;
-			mainThreadTasks.notifyAll();
+			taskData.notifyAll();
 		}
 		if (more) scheduleQueue();
 	}

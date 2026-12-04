@@ -9,7 +9,7 @@ import jimm.*;
 import jimm.comm.connections.Connection;
 
 public final class PacketMemoryTest {
-    static boolean baseline; static Vector tasks; static volatile Object sink;
+    static boolean baseline; static Vector legacyTasks; static volatile Object sink;
     static final int ROUNDS=4096;
     static void check(boolean value,String reason){if(!value)throw new AssertionError(reason);}
     static Field f(Class type,String name)throws Exception{Field field=type.getDeclaredField(name);field.setAccessible(true);return field;}
@@ -30,9 +30,13 @@ public final class PacketMemoryTest {
             kind=in.readUnsignedByte();state=in.readUnsignedByte();token=blob(in);ref=blob(in);ack=blob(in);
         }
     }
-    static Message queued(){
-        check(tasks.size()==2 && tasks.elementAt(1) instanceof Object[],"one packet did not schedule exactly one message");
-        Object[] args=(Object[])tasks.elementAt(1);check(args.length==1 && args[0] instanceof Message,"message task payload changed");return (Message)args[0];
+    static void discardTasks()throws Exception{
+        if(baseline)legacyTasks.removeAllElements();else UiQueueProbe.discard();
+    }
+    static int taskCount()throws Exception{return baseline?legacyTasks.size()/2:UiQueueProbe.size();}
+    static Message queued()throws Exception{
+        check(taskCount()==1,"one packet did not schedule exactly one message");
+        Object[] args=baseline?(Object[])legacyTasks.elementAt(1):UiQueueProbe.first();check(args.length==1 && args[0] instanceof Message,"message task payload changed");return (Message)args[0];
     }
     static void packets(String dir)throws Exception{
         DataInputStream in=new DataInputStream(new FileInputStream(dir+"/messages.bin"));int count=in.readUnsignedShort();
@@ -41,10 +45,10 @@ public final class PacketMemoryTest {
             Case c=new Case(in);if(c.name.equals("benchmark"))benchmark=c;
             if(c.name.equals("c2-4"))plain=c;
             if(baseline && c.state==3)continue;
-            tasks.removeAllElements();socket.clear();SnacPacket packet=new SnacPacket(4,7,1,new byte[0],c.packet.clone());
+            discardTasks();socket.clear();SnacPacket packet=new SnacPacket(4,7,1,new byte[0],c.packet.clone());
             try{listener.forward(packet);check(c.state!=3,"malformed packet was accepted: "+c.name);}
             catch(JimmException error){check(c.state==3 && !error.isCritical(),"unexpected/critical parse error: "+c.name);}
-            if(c.state!=1){check(tasks.isEmpty() && socket.count==0,"ignored/malformed packet queued a message or ACK: "+c.name);continue;}
+            if(c.state!=1){check(taskCount()==0 && socket.count==0,"ignored/malformed packet queued a message or ACK: "+c.name);continue;}
             Message message=queued();check(c.text.equals(message.getText()),"text changed: "+c.name);
             check(c.url.length()==0 || message instanceof UrlMessage && c.url.equals(((UrlMessage)message).getUrl()),"browser URL changed: "+c.name);
             int kind=baseline && message instanceof UrlMessage?0:c.kind;
@@ -59,14 +63,14 @@ public final class PacketMemoryTest {
         }
         in.close();check(benchmark!=null && plain!=null,"allocation fixture missing");
         measure(listener,plain,"ordinary");measure(listener,benchmark,"with ignored TLVs");
-        tasks.removeAllElements();socket.clear();
+        discardTasks();socket.clear();
         System.out.println("PASS: real channel 1/2/4 and extended messages, media, quotes, exact ACKs, immutable ownership and malformed nested boundaries");
     }
     static void measure(ActionListener listener,Case example,String name)throws Exception{
         SnacPacket packet=new SnacPacket(4,7,1,new byte[0],example.packet);
-        for(int i=0;i<1024;i++){tasks.removeAllElements();socket.clear();listener.forward(packet);}
+        for(int i=0;i<1024;i++){discardTasks();socket.clear();listener.forward(packet);}
         com.sun.management.ThreadMXBean meter=meter();long id=Thread.currentThread().getId(),before=meter.getThreadAllocatedBytes(id);
-        for(int i=0;i<ROUNDS;i++){tasks.removeAllElements();socket.clear();listener.forward(packet);}
+        for(int i=0;i<ROUNDS;i++){discardTasks();socket.clear();listener.forward(packet);}
         long allocated=meter.getThreadAllocatedBytes(id)-before;
         System.out.println("METRIC desktop: 4096 incoming 900-char messages "+name+" = "+allocated+" allocated bytes");
         if(!baseline)check(allocated<ROUNDS*9000L,"incoming parser still allocates copies of large ignored/body/text TLVs");
@@ -152,7 +156,8 @@ public final class PacketMemoryTest {
         try{
             f(Options.class,"options").set(null,new Hashtable());m(Options.class,"setDefaults").invoke(null);
             Constructor ctor=MainThread.class.getDeclaredConstructor();ctor.setAccessible(true);ctor.newInstance();
-            tasks=(Vector)f(MainThread.class,"mainThreadTasks").get(null);new Icq();f(Icq.class,"c").set(null,socket);
+            if(baseline)legacyTasks=(Vector)f(MainThread.class,"mainThreadTasks").get(null);
+            new Icq();f(Icq.class,"c").set(null,socket);
             packets(args[0]);contacts(args[0]);textAndOptions();
         }finally{
             Jimm.getTimerRef().cancel();Object canvas=f(VirtualList.class,"virtualCanvas").get(null);((Timer)f(canvas.getClass(),"repeatTimer").get(canvas)).cancel();

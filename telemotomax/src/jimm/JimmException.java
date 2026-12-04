@@ -25,6 +25,7 @@ package jimm;
 
 import jimm.util.ResourceBundle;
 import jimm.comm.Icq;
+import jimm.comm.connections.Connection;
 
 import javax.microedition.lcdui.*;
 
@@ -149,97 +150,54 @@ public class JimmException extends Exception
 	// Exception handler
 	public synchronized static Alert handleException(JimmException e)
 	{
+		return handleConnectionError(e, null, null);
+	}
+
+	// Keepalive failures can arrive after a manual reconnect. Checking the
+	// owner and detaching that specific socket must be one lifecycle operation.
+	public static Alert handleConnectionError(JimmException e, Thread owner, Connection socket)
+	{
 
 		// Critical exception
 		if (e.isCritical())
 		{
 			// Reset comm. subsystem
 
-			boolean diconnFlag, wasConnected, nextStartupAddress;
-			synchronized (Icq.class)
+			boolean closeSocket = false;
+			try
 			{
-				diconnFlag = Icq.isDisconnected();
-				wasConnected = Icq.isConnected();
-				nextStartupAddress = !diconnFlag && !wasConnected
-						&& Icq.nextStartupAddress(e.getErrCode());
-				Icq.disconnect(true);
-				Icq.setDisconnected(diconnFlag);
-				Icq.resetServerCon();
-			}
-
-//#sijapp cond.if target isnot "DEFAULT"#
-			// One warning per lost established session, never for login retries.
-			if (wasConnected && !diconnFlag)
-				ContactList.playSoundNotification(ContactList.SOUND_TYPE_DISCONNECT);
-//#sijapp cond.end#
-
-			// Set offline status for all contacts and reset online counters 
-			ContactList.setStatusesOffline();
-			SplashCanvas.setStatusToDraw(JimmUI.statusOfflineImg);
-			SplashCanvas.setErrFlag(true);
-
-			Alert errorMsg = null;
-
-			// Переподключаться ли самим: ошибка не «неверный пароль» и
-			// подобное, отключались не руками, и переподключение включено.
-			boolean auto = Icq.isNotCriticalConnectionError(e.getErrCode())
-					&& !Icq.isDisconnected()
-					&& Options.getBoolean(Options.OPTION_RECONNECT);
-			
-			if (nextStartupAddress)
-			{
-				SplashCanvas.setLastErrCode(e.getFullErrCode());
-				Threads.reconnect();
-			}
-			else if (auto && Icq.reconnect_attempts > 0)
-			{
-				int reconTotal = Options.getInt(Options.OPTION_RECONNECT_NUMBER);
-				SplashCanvas.setLastErrCode(e.getFullErrCode()+" "+(reconTotal-Icq.reconnect_attempts+1)+"/"+reconTotal);
-				ConnLog.note(e.getFullErrCode() + " повтор " + (reconTotal - Icq.reconnect_attempts + 1) + "/" + reconTotal);
-				Icq.reconnect_attempts--;
-				
-				DebugLog.addText("err_code="+e.getFullErrCode());
-				
-				switch (e._ErrCode)
+				boolean notify;
+				Alert errorMsg;
+				synchronized (Icq.class)
 				{
-				case 113: case 114:
-				case 118: case 100:
-				case 121:
-					Icq.rotateServersList();
-					break;
+					if (owner != null && !Icq.isCurrentConnection(owner, socket)) return null;
+					closeSocket = socket != null;
+					boolean manual = Icq.isDisconnected();
+					boolean wasConnected = Icq.isConnected();
+					notify = wasConnected && !manual;
+					boolean nextAddress = !manual && !wasConnected
+							&& Icq.nextStartupAddress(e.getErrCode());
+					Icq.disconnect(true, socket);
+					Icq.setDisconnected(manual);
+					Icq.resetServerCon();
+					// Commit roster state and retry selection before another login
+					// can claim the connection. UI delivery and close may block.
+					errorMsg = reportDisconnect(e, nextAddress);
 				}
-				
-				Threads.reconnect();
+//#sijapp cond.if target isnot "DEFAULT"#
+				if (notify) ContactList.playSoundNotification(ContactList.SOUND_TYPE_DISCONNECT);
+//#sijapp cond.end#
+				if (errorMsg != null && !Icq.isConnected() && !Icq.isConnecting())
+				{
+					if (SplashCanvas.locked()) SplashCanvas.unlock(true);
+					MainThread.activateMainMenu(errorMsg);
+				}
+				return errorMsg;
 			}
-			else if (auto)
+			finally
 			{
-				// Попытки кончились, а сети всё нет. Jimm здесь сдавался и
-				// показывал ошибку — на GPRS обрыв на несколько минут
-				// (метро, лифт, перерегистрация) обычное дело, и телефон
-				// потом лежал «отключён», пока не нажмёшь «Подключиться».
-				// Не сдаёмся: пробуем раз в минуту, пока не получится или
-				// пока не отключат руками.
-				SplashCanvas.setLastErrCode(e.getFullErrCode() + " "
-						+ ResourceBundle.getString("reconnect_waiting"));
-				ConnLog.note(e.getFullErrCode() + " ждём сеть, повтор через минуту");
-				DebugLog.addText("err_code=" + e.getFullErrCode() + " (slow retry)");
-				Threads.reconnect(Threads.SLOW_RECONNECT_MS);
+				if (closeSocket) socket.forceDisconnect();
 			}
-			else
-			{
-				ConnLog.note(e.getFullErrCode() + " стоп"
-						+ (Icq.isDisconnected() ? " (отключено руками)" : "")
-						+ (Options.getBoolean(Options.OPTION_RECONNECT) ? "" : " (переподключение выключено)"));
-				// Unlock splash (if locked)
-				if (SplashCanvas.locked())
-					SplashCanvas.unlock(true);
-
-				// Display error message
-				errorMsg = new Alert(ResourceBundle.getString("error"), e.getMessage(), null, AlertType.ERROR);
-				errorMsg.setTimeout(Alert.FOREVER);
-				MainThread.activateMainMenu(errorMsg);
-			}
-			return (errorMsg);
 		}
 		// Non-critical exception
 		else
@@ -270,4 +228,71 @@ public class JimmException extends Exception
 		}
 
 	}
+
+	private static Alert reportDisconnect(JimmException e, boolean nextStartupAddress)
+	{
+		// Set offline status for all contacts and reset online counters
+		ContactList.setStatusesOffline();
+		SplashCanvas.setStatusToDraw(JimmUI.statusOfflineImg);
+		SplashCanvas.setErrFlag(true);
+
+		Alert errorMsg = null;
+
+		// Переподключаться ли самим: ошибка не «неверный пароль» и
+		// подобное, отключались не руками, и переподключение включено.
+		boolean auto = Icq.isNotCriticalConnectionError(e.getErrCode())
+				&& !Icq.isDisconnected()
+				&& Options.getBoolean(Options.OPTION_RECONNECT);
+
+		if (nextStartupAddress)
+		{
+			SplashCanvas.setLastErrCode(e.getFullErrCode());
+			Threads.reconnect();
+		}
+		else if (auto && Icq.reconnect_attempts > 0)
+		{
+			int reconTotal = Options.getInt(Options.OPTION_RECONNECT_NUMBER);
+			SplashCanvas.setLastErrCode(e.getFullErrCode()+" "+(reconTotal-Icq.reconnect_attempts+1)+"/"+reconTotal);
+			ConnLog.note(e.getFullErrCode() + " повтор " + (reconTotal - Icq.reconnect_attempts + 1) + "/" + reconTotal);
+			Icq.reconnect_attempts--;
+
+			DebugLog.addText("err_code="+e.getFullErrCode());
+
+			switch (e._ErrCode)
+			{
+			case 113: case 114:
+			case 118: case 100:
+			case 121:
+				Icq.rotateServersList();
+				break;
+			}
+
+			Threads.reconnect();
+		}
+		else if (auto)
+		{
+			// Попытки кончились, а сети всё нет. Jimm здесь сдавался и
+			// показывал ошибку — на GPRS обрыв на несколько минут
+			// (метро, лифт, перерегистрация) обычное дело, и телефон
+			// потом лежал «отключён», пока не нажмёшь «Подключиться».
+			// Не сдаёмся: пробуем раз в минуту, пока не получится или
+			// пока не отключат руками.
+			SplashCanvas.setLastErrCode(e.getFullErrCode() + " "
+					+ ResourceBundle.getString("reconnect_waiting"));
+			ConnLog.note(e.getFullErrCode() + " ждём сеть, повтор через минуту");
+			DebugLog.addText("err_code=" + e.getFullErrCode() + " (slow retry)");
+			Threads.reconnect(Threads.SLOW_RECONNECT_MS);
+		}
+		else
+		{
+			ConnLog.note(e.getFullErrCode() + " стоп"
+					+ (Icq.isDisconnected() ? " (отключено руками)" : "")
+					+ (Options.getBoolean(Options.OPTION_RECONNECT) ? "" : " (переподключение выключено)"));
+			// Display error message
+			errorMsg = new Alert(ResourceBundle.getString("error"), e.getMessage(), null, AlertType.ERROR);
+			errorMsg.setTimeout(Alert.FOREVER);
+		}
+		return (errorMsg);
+	}
+
 }

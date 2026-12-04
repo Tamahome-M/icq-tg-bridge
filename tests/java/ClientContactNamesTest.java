@@ -26,9 +26,8 @@ public final class ClientContactNamesTest {
         Packet packet=offline?new FromIcqSrvPacket(0,0,0,1,"100500",0x41,new byte[0],data)
                              :new SnacPacket(4,7,1,new byte[0],data);
         listener.receive(packet);
-        Vector tasks=(Vector)field(MainThread.class,"mainThreadTasks").get(null);
-        check(tasks.size()==2,"message did not queue exactly one UI task: "+label);
-        Message message=(Message)((Object[])tasks.elementAt(1))[0];
+        check(UiQueueProbe.size()==1,"message did not queue exactly one UI task: "+label);
+        Message message=(Message)UiQueueProbe.first()[0];
         Arrays.fill(data,(byte)0); // Names must own their text, never keep the receive buffer.
         Display.flush();
         check(message.getSenderName()==null,"UI message still retains redundant sender name");
@@ -40,9 +39,7 @@ public final class ClientContactNamesTest {
         invoke(ContactList.class,"invalidateUinIndex");
         ((Hashtable)field(ChatHistory.class,"historyTable").get(null)).clear();
         ((Vector)field(ChatHistory.class,"historyUins").get(null)).removeAllElements();ChatHistory.currentChat=null;
-        ((Vector)field(MainThread.class,"mainThreadTasks").get(null)).removeAllElements();
-        field(MainThread.class,"queuedBytes").setInt(null,0);field(MainThread.class,"queueScheduled").setBoolean(null,false);
-        Display.queued.removeAllElements();wire.sends=0;
+        UiQueueProbe.reset(Display.queued);wire.sends=0;
     }
     static ContactItem contact(int uin){return ContactList.getItembyUIN(String.valueOf(uin));}
     static void named(int uin,String expected){

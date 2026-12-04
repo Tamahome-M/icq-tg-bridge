@@ -86,7 +86,6 @@ public class ClientPerformanceTest {
   int calls=Display.queued.size();System.out.println("METRIC 200 UI tasks scheduled callbacks="+calls);
   if(!baseline)check(calls==1,"UI task burst schedules duplicate callbacks");
   Display.flush();check(back.shown.size()==100,"batched UI events were lost");
-  if(!baseline)check(((Vector)f(MainThread.class,"mainThreadTasks").get(null)).capacity()<=64,"static UI queue retained burst capacity");
   for(int i=0;i<100;i++)check(("event "+i).equals(back.shown.elementAt(i)),"UI task order changed");
   MainThread.addMainThreadTask(showTime,"next batch");check(Display.queued.size()==1,"queue lost wakeup after previous batch");Display.flush();
   check("next batch".equals(f(VirtualList.class,"bottomText").get(null)),"new UI batch not delivered");
@@ -99,7 +98,12 @@ public class ClientPerformanceTest {
   final Vector handled=new Vector();
   final int run=f(MainThread.class,"TYPE_RUN").getInt(null);
   for(int i=0;i<1000;i++)MainThread.showTime();
-  check(Display.queued.size()==1&&((Vector)f(MainThread.class,"mainThreadTasks").get(null)).size()==2,"clock ticks did not coalesce");
+  check(Display.queued.size()==1&&UiQueueProbe.size()==1,"clock ticks did not coalesce");
+  final int caption=f(MainThread.class,"TYPE_UPDATE_CL_CAPTION").getInt(null);
+  for(int i=0;i<64;i++)MainThread.addMainThreadTask(caption);
+  check(Display.queued.size()==1 && UiQueueProbe.size()==2,"caption and clock must coalesce independently");
+  UiQueueProbe.reset(Display.queued);
+  MainThread.showTime();
   Display.flush();
   Thread producer=new Thread(){public void run(){for(int i=0;i<200;i++){
    final int n=i;MainThread.addMainThreadTask(run,new Runnable(){public void run(){handled.addElement(Integer.valueOf(n));}});
@@ -108,7 +112,7 @@ public class ClientPerformanceTest {
   while((producer.isAlive()||!Display.queued.isEmpty())&&System.currentTimeMillis()<limit){Display.flush();Thread.sleep(1);}
   producer.join(100);check(!producer.isAlive()&&handled.size()==200,"bounded queue lost/stalled a producer");
   for(int i=0;i<200;i++)check(((Integer)handled.elementAt(i)).intValue()==i,"UI task order changed");
-  check(((Vector)f(MainThread.class,"mainThreadTasks").get(null)).capacity()<=128,"UI queue retained burst capacity");
+  UiQueueProbe.checkReleased();
   MainThread.addMainThreadTask(run,new Runnable(){public void run(){MainThread.addMainThreadTask(run,new Runnable(){public void run(){handled.addElement("during callback");}});}});
   Display.flush();check("during callback".equals(handled.lastElement()),"nested UI event lost its wake");
   MainThread.addMainThreadTask(run,new Runnable(){public void run(){handled.addElement("next batch");}});

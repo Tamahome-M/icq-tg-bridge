@@ -82,13 +82,8 @@ public class TimerTasks extends TimerTask
 		try { runTask(); }
 		catch (Throwable failure)
 		{
-			cancel();
-			System.gc();
-			if (type == ICQ_KEEPALIVE && Icq.isCurrentConnection(connectionThread, connection))
-			{
-				try { JimmException.handleException(new JimmException(120, 5, JimmException.ICQ_MAIN)); }
-				catch (Throwable ignore) { try { Icq.disconnect(true); } catch (Throwable ignored) {} }
-			}
+			if (type != ICQ_KEEPALIVE) cancel();
+			if (failure instanceof OutOfMemoryError) System.gc();
 		}
 	}
 
@@ -120,39 +115,7 @@ public class TimerTasks extends TimerTask
 					cancel();
 					break;
 				}
-				if (Icq.isConnected()
-						&& Options.getBoolean(Options.OPTION_KEEP_CONN_ALIVE))
-				{
-					// Даём каждому пингу целый интервал на ответ. Последний
-					// тоже входит в порог; любые данные моста сбрасывают счёт.
-					int pingLimit = Options.pingMissLimit();
-					if (Icq.getUnansweredPings(connectionThread, connection) >= pingLimit)
-					{
-						ConnLog.note("нет ответа на " + pingLimit + " пингов — обрыв");
-						Icq.resetPingWatch();
-						JimmException.handleException(
-								new JimmException(120, 3, JimmException.ICQ_MAIN));
-						break;
-					}
-					// Instantiate and send an alive packet
-					try
-					{
-						// Сокет своего сеанса: отменённая задача, уже начавшая
-						// отправку, не должна пинговать новый вход.
-						connection.sendPacket(new jimm.comm.Packet(5, new byte[0]));
-						Icq.notePingSent(connectionThread, connection);
-					} catch (JimmException e)
-					{
-						if (!Icq.isCurrentConnection(connectionThread, connection))
-						{
-							cancel();
-							break;
-						}
-						JimmException.handleException(e);
-						if (e.isCritical())
-							cancel();
-					}
-				}
+				Icq.keepAliveTick(connectionThread, connection, System.currentTimeMillis());
 				break;
 				
 			case TYPE_FLASH:
