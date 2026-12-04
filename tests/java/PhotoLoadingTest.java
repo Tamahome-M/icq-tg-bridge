@@ -164,6 +164,47 @@ public class PhotoLoadingTest {
   javax.microedition.lcdui.Image.entered=null;javax.microedition.lcdui.Image.proceed=null;
   System.out.println("PASS: 20 rapid photo switches retain one decoder and latest waiting JPEG, serialize native decode and drop late bitmap");
  }
+ static RequestBartAction dequeue(Vector queued)throws Exception{
+  long end=System.currentTimeMillis()+3000;
+  while(queued.isEmpty() && System.currentTimeMillis()<end)Thread.sleep(5);
+  check(queued.size()==1,"expected one request for the selected photo");
+  return (RequestBartAction)queued.remove(0);
+ }
+ static void smallPhoto(SOCKETConnection conn, byte[] token, byte[] jpeg, boolean reducedAllowed)throws Exception{
+  new Icq();
+  f(Icq.class,"connected").setBoolean(null,true);
+  Vector queued=(Vector)f(Icq.class,"reqAction").get(null);
+  Method init=RequestBartAction.class.getDeclaredMethod("init");init.setAccessible(true);
+  Method forward=RequestBartAction.class.getDeclaredMethod("forward",Packet.class);forward.setAccessible(true);
+  for(int scenario=0;scenario<(reducedAllowed?3:1);scenario++){
+   // A V3-sized decoder that rejects the full bitmap, even when the transfer succeeds.
+   javax.microedition.lcdui.Image.mode=scenario==1?1:4;
+   PhotoViewer.show("1000001",token,null);
+   PhotoViewer viewer=(PhotoViewer)Jimm.display.getCurrent();
+   RequestBartAction full=dequeue(queued);
+   init.invoke(full);forward.invoke(full,next(conn));
+   if(reducedAllowed){
+    RequestBartAction small=dequeue(queued);
+    check(small!=full && Arrays.equals(token,(byte[])f(RequestBartAction.class,"token").get(small)),
+          "retry changed the album member");
+    check(f(RequestBartAction.class,"extraFlags").getInt(small)==8,"missing compact JPEG flag");
+    if(scenario==2)viewer.onBart(jpeg); // Old bridge ignores the flag.
+    else {init.invoke(small);forward.invoke(small,next(conn));}
+   }
+   long end=System.currentTimeMillis()+3000;
+   while("photo_loading".equals(f(PhotoViewer.class,"status").get(viewer)) && System.currentTimeMillis()<end)Thread.sleep(5);
+   if(reducedAllowed && scenario==0){
+    check(f(PhotoViewer.class,"image").get(viewer)!=null && f(PhotoViewer.class,"status").get(viewer)==null,
+          "could not open reduced member after decoder OOM");
+   }else{
+    check("photo_memory".equals(f(PhotoViewer.class,"status").get(viewer)),
+          "older bridge or persistent OOM should report final memory error");
+   }
+   check(queued.isEmpty(),"unbounded photo retry");
+  }
+  javax.microedition.lcdui.Image.mode=0;
+  System.out.println("PASS: selected album token, reduced JPEG on decoder OOM, bounded failure with old bridge/low heap; compact="+reducedAllowed);
+ }
  static void avatar(SnacPacket photo)throws Exception{
   byte[] body=(byte[])photo.getDataRef().clone();int marker=1+(body[0]&255);
   byte[] hash=Arrays.copyOfRange(body,marker+4,marker+20);
@@ -227,6 +268,7 @@ public class PhotoLoadingTest {
     javax.microedition.lcdui.Image.lastOffset,javax.microedition.lcdui.Image.lastOffset+javax.microedition.lcdui.Image.lastLength)),"ranged photo JPEG bytes changed");
    check(f(PhotoViewer.class,"image").get(viewer)!=null,"ranged photo failed decoding");
    System.out.println("PASS: photo decoder uses the original SNAC body and JPEG range without a payload copy");
+   smallPhoto(conn,hex(args[5]),expected,Boolean.parseBoolean(args[6]));
    memory(expected);avatar(response);dimensions(expected);serial(expected);failures(expected);
   }finally{
    conn.forceDisconnect();Jimm.getTimerRef().cancel();

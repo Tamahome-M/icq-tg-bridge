@@ -1,6 +1,7 @@
 """Telegram updates, persistent queue, paged history and per-photo BART requests."""
 import asyncio
 import datetime as dt
+import io
 import struct
 import sys
 import tempfile
@@ -10,6 +11,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from PIL import Image
 from telethon import types, utils
 from bridge.bridge import Bridge
 from bridge.config import Config
@@ -17,6 +19,7 @@ from bridge.oscar import blocks, const as C
 from bridge.oscar.proto import Snac, pstr8
 from bridge.oscar.server import Session
 from tests.test_contact_names import incoming_tlvs
+from tests.test_telemotomax import small_jpeg
 
 PEER = types.PeerChannel(42)
 CHAT = utils.get_peer_id(PEER)
@@ -129,6 +132,40 @@ class Albums(unittest.IsolatedAsyncioTestCase):
             token = incoming_tlvs(call.args[2]).get(C.TLV_TMM_ATTACH)[1:]
             self.assertEqual(self.server.attachments[token][1], "photo:"+str(self.group[i].id))
         self.assertEqual(self.server.awaiting, {frames[-1].args[2][:8]: 7})
+
+    async def test_smaller_retry_only_resizes_the_selected_photo(self):
+        self.server.session = self.session
+        self.session.media.update(photo_width=160, photo_height=200, photo_max_kb=7)
+        self.side.photo_bytes = AsyncMock(return_value=small_jpeg())
+        await self.session.deliver(self.uin, "[фото: 2]", attach="album:11,15")
+        packet = self.session.send_snac.await_args.args[2]
+        tokens = incoming_tlvs(packet).get(C.TLV_TMM_ATTACH)
+        self.assertEqual(len(tokens), 1 + 2 * 16)
+        selected = tokens[17:]
+        target = pstr8(str(self.uin).encode())
+        self.side.photo_bytes.assert_not_awaited()
+
+        async def request(flags):
+            body = target + b"\x01" + struct.pack(">HBB", C.BART_PHOTO, flags, len(selected)) + selected
+            await self.session.on_icon_request(Snac(C.SSBI, C.SSBI_ICQ_REQ, 0, 1, body))
+            family, subtype, reply = self.session.send_snac.await_args.args
+            self.assertEqual((family, subtype), (C.SSBI, C.SSBI_ICQ_REPLY))
+            header = blocks.icon_reply(self.uin, selected, b"", C.BART_PHOTO)[:-2]
+            self.assertTrue(reply.startswith(header))
+            data = reply[len(header) + 2:]
+            self.assertEqual(int.from_bytes(reply[len(header):len(header) + 2], "big"), len(data))
+            self.assertLessEqual(len(data), 7 * 1024)
+            self.side.photo_bytes.assert_awaited_once_with(CHAT, 15)
+            self.side.photo_bytes.reset_mock()
+            with Image.open(io.BytesIO(data)) as jpeg:
+                self.assertEqual(jpeg.format, "JPEG")
+                return jpeg.size
+
+        self.assertEqual(await request(0x21), (150, 200))  # existing rotation and size
+        self.assertEqual(await request(0x21 | C.BART_PHOTO_SMALL), (72, 96))
+        self.assertEqual(await request(0x11 | C.BART_PHOTO_SMALL), (96, 72))
+        self.session.media.update(photo_width=64, photo_height=64)
+        self.assertEqual(await request(0x11 | C.BART_PHOTO_SMALL), (64, 48))
 
     async def test_order_identity_and_fallback(self):
         self.side.on_message = AsyncMock(return_value=True)

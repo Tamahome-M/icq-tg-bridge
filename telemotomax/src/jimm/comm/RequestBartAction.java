@@ -117,6 +117,18 @@ public class RequestBartAction extends Action implements Icq.BartConnectListener
 		extraFlags = flags;
 	}
 
+//#sijapp cond.if modules_MOTOMAGX!="true"#
+	/** Retry this same album member once with a JPEG that fits in 96x96 pixels. */
+	public RequestBartAction smallerPhoto(Listener recipient)
+	{
+		final int smallPhoto = 0x08;
+		if ((extraFlags & smallPhoto) != 0) return null;
+		RequestBartAction next = new RequestBartAction(uin, BART_PHOTO, token, recipient);
+		next.setFlags(extraFlags | smallPhoto);
+		return next;
+	}
+//#sijapp cond.end#
+
 	public RequestBartAction(String uin, int bartType, byte[] token, Listener listener)
 	{
 		super(false, true);

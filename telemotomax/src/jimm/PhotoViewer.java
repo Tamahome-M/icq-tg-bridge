@@ -97,6 +97,9 @@ public class PhotoViewer extends Canvas implements CommandListener, JimmScreen,
 	}
 
 	private final JimmScreen back;
+//#sijapp cond.if modules_MOTOMAGX!="true"#
+	private final int session = Icq.getSessionId();
+//#sijapp cond.end#
 	private volatile Image image;
 	private RequestBartAction request;
 	private volatile String status;
@@ -119,17 +122,24 @@ public class PhotoViewer extends Canvas implements CommandListener, JimmScreen,
 		}
 		PhotoViewer viewer = new PhotoViewer(back);
 		viewer.status = ResourceBundle.getString("photo_loading");
-		if (current != null) { current.image = null; discardPhoto(current); Icq.cancelAction(current.request); }
+		PhotoViewer previous = current;
+		if (previous != null) previous.dismiss();
 		current = viewer;
 		Jimm.display.setCurrent(viewer);
+		viewer.load(new RequestBartAction(uin, RequestBartAction.BART_PHOTO, token, viewer));
+	}
+
+	private synchronized void load(RequestBartAction next)
+	{
+		if (current != this) return;
+		request = next;
 		try
 		{
-			viewer.request = new RequestBartAction(uin, RequestBartAction.BART_PHOTO, token, viewer);
-			Icq.requestAction(viewer.request);
+			Icq.requestAction(request);
 		}
 		catch (JimmException e)
 		{
-			viewer.onBartError(e.getMessage());
+			onBartError(e.getMessage());
 		}
 	}
 
@@ -236,7 +246,13 @@ public class PhotoViewer extends Canvas implements CommandListener, JimmScreen,
 					ConnLog.note("фото: память JPEG, попытка " + (attempt + 1)
 							+ "; свободно " + (Runtime.getRuntime().freeMemory() / 1024)
 							+ " КБ" + (e.getMessage() == null ? "" : "; " + e.getMessage()));
-					if (attempt == 1) failure = ResourceBundle.getString("photo_memory");
+					if (attempt == 1)
+					{
+//#sijapp cond.if modules_MOTOMAGX!="true"#
+						if ((width > 96 || height > 96) && retrySmallerPhoto()) return;
+//#sijapp cond.end#
+						failure = ResourceBundle.getString("photo_memory");
+					}
 				}
 				catch (Throwable e)
 				{
@@ -246,13 +262,28 @@ public class PhotoViewer extends Canvas implements CommandListener, JimmScreen,
 				}
 			}
 			if (img == null && failure == null) failure = ResourceBundle.getString("photo_format");
-			if (current != PhotoViewer.this) return;
-			image = img;
-			status = failure;
+			synchronized (this)
+			{
+				if (current != this) return;
+				image = img;
+				status = failure;
+			}
 			if (img != null) ConnLog.note("фото: JPEG открыт");
 			repaint();
 		}
 	}
+
+//#sijapp cond.if modules_MOTOMAGX!="true"#
+	private synchronized boolean retrySmallerPhoto()
+	{
+		if (current != this || request == null || session != Icq.getSessionId()) return false;
+		RequestBartAction smaller = request.smallerPhoto(this);
+		if (smaller == null) return false;
+		ConnLog.note("фото: запрошена уменьшенная копия");
+		load(smaller);
+		return true;
+	}
+//#sijapp cond.end#
 
 	// Read the SOF dimensions without allocating or decoding a bitmap.
 	private static int jpegSize(byte[] raw)
@@ -372,12 +403,18 @@ public class PhotoViewer extends Canvas implements CommandListener, JimmScreen,
 
 	private void close()
 	{
+		if (dismiss()) MainThread.activateScreenMT(back);
+	}
+
+	private synchronized boolean dismiss()
+	{
 		boolean owned = current == this;
 		if (owned) current = null;
 		image = null;                     // free the picture first
 		discardPhoto(this);
 		Icq.cancelAction(request);
-		if (owned) MainThread.activateScreenMT(back);
+		request = null;
+		return owned;
 	}
 
 	public void activate()

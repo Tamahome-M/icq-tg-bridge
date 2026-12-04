@@ -4,7 +4,7 @@ import java.io.*;
 import java.lang.reflect.*;
 import java.util.*;
 import javax.microedition.lcdui.*;
-import DrawControls.TextList;
+import DrawControls.VirtualList;
 import jimm.comm.*;
 import jimm.comm.connections.Connection;
 
@@ -19,6 +19,14 @@ public final class ClientContactNamesTest {
     }
     static Wire wire=new Wire();
     static class Receiver extends ActionListener {void receive(Packet p)throws JimmException{forward(p);}}
+    static class ListPaintProbe extends VirtualList {
+        Graphics lastPaint;
+        ListPaintProbe(){super(null);}
+        protected int getSize(){return 0;}
+        protected void get(int index,DrawControls.ListItem item){}
+        public void paintAllOnGraphics(Graphics g,int mode,int x,int y){lastPaint=g;}
+        void draw(Graphics g){paint(g);}
+    }
     static Receiver listener=new Receiver();
     static Message receive(String label)throws Exception{
         Object[] row=(Object[])packets.get(label);byte[] data=((byte[])row[1]).clone();
@@ -78,13 +86,37 @@ public final class ClientContactNamesTest {
         PhotoViewer.show(String.valueOf(TG),album.getAttachToken(),albumChat);
         Vector requests=(Vector)field(Icq.class,"reqAction").get(null);
         check(requests.isEmpty(),"opening album choices fetched photo bytes");
-        TextList choices=(TextList)DrawControls.VirtualList.getCurrent();
-        choices.selectTextByIndex(2);
-        Object picker=field(DrawControls.VirtualList.class,"commandListener").get(choices);
-        ((javax.microedition.lcdui.CommandListener)picker).commandAction(JimmUI.cmdSelect,null);
+        PhotoAlbum choices=(PhotoAlbum)VirtualList.getCurrent();
+        choices.setCurrentItem(2);
+        Displayable listCanvas=Jimm.display.getCurrent();
+        Method hide=listCanvas.getClass().getDeclaredMethod("hideNotify");hide.setAccessible(true);
+        Field buffer=field(VirtualList.class,"bDIimage");
+        Graphics screen=new Graphics();ListPaintProbe probe=new ListPaintProbe();
+        Image.rejectBuffer=true;int allocations=Image.bufferAllocations;
+        probe.draw(screen);probe.draw(screen);
+        check(probe.lastPaint==screen && Image.bufferAllocations==allocations+1 && buffer.get(null)==null,
+              "low-memory list paint should draw directly without retrying allocation every frame");
+        choices.commandAction(JimmUI.cmdSelect,null);
+        hide.invoke(listCanvas); // Fake Display leaves MIDP callbacks to the test.
         RequestBartAction request=(RequestBartAction)requests.lastElement();
         check(Arrays.equals((byte[])field(RequestBartAction.class,"token").get(request),
               Arrays.copyOfRange(album.getAttachToken(),32,48)),"third album photo fetched the wrong token");
+        ((PhotoViewer)Jimm.display.getCurrent()).commandAction(JimmUI.cmdBack,null);
+        Display.flush();
+        check(choices.isActive() && choices.getCurrIndex()==2,"back from photo lost album selection");
+        Image.rejectBuffer=false;probe.draw(screen);
+        check(probe.lastPaint!=screen && buffer.get(null)!=null,"list did not recover buffering on return");
+        choices.setCurrentItem(0);
+        choices.vlItemClicked(choices);
+        hide.invoke(listCanvas);
+        check(buffer.get(null)==null,"photo entry retained the hidden list's full-screen bitmap");
+        request=(RequestBartAction)requests.lastElement();
+        check(Arrays.equals((byte[])field(RequestBartAction.class,"token").get(request),
+              Arrays.copyOfRange(album.getAttachToken(),0,16)),"switching photos fetched the wrong token");
+        ((PhotoViewer)Jimm.display.getCurrent()).commandAction(JimmUI.cmdBack,null);
+        Display.flush();
+        choices.commandAction(JimmUI.cmdBack,null);
+        check(albumChat.textList.isActive(),"back from album did not restore chat");
         requests.removeAllElements();
         reset();receive("offline");named(TG,"Мама");check(wire.sends==0,"offline names create network traffic");
         System.out.println("PASS: real bridge live channel 1/2, photo/browser URL and offline packets immediately name temporary contacts, chat titles and first headers; exact ACK counts, no profile requests");
