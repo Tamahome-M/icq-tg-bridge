@@ -7,7 +7,7 @@ import os
 import struct
 import time
 
-from ..history import album_members
+from ..history import MAX_ALBUM_PHOTOS, album_members
 
 from . import const as C
 from .proto import Reader, TLVList, pstr8, pstr16, tlv, tlv_u16, tlv_u32
@@ -83,7 +83,8 @@ def attachment_tokens(attach: str, token_for, albums: bool) -> bytes:
     members = album_members(attach)
     if not members:
         return (token_for(attach) or b"") if attach else b""
-    tokens = [token_for(member) for member in (members if albums else members[:1])]
+    limit = MAX_ALBUM_PHOTOS if albums else 1
+    tokens = [token_for(member) for member in members[:limit]]
     return b"".join(tokens) if all(tokens) else b""
 
 

@@ -78,6 +78,7 @@ TAGS = {
     "SHARE": "",
     "INLINE_KEYBOARD": "",
 }
+MEDIA_KINDS = {"PHOTO": "photo", "VIDEO": "video", "AUDIO": "voice", "FILE": "file"}
 
 
 def to_peer(chat_id: int) -> int:
@@ -110,9 +111,13 @@ def _enum_value(value) -> str:
     return str(getattr(value, "value", value) or "")
 
 
+def _attachment_type(attach) -> str:
+    return _enum_value(_attr(attach, "type", _attr(attach, "_type", ""))).upper()
+
+
 def attachment_tag(attach) -> str:
     """Короткая пометка вложения, понятная старому клиенту."""
-    kind = _enum_value(_attr(attach, "type", _attr(attach, "_type", ""))).upper()
+    kind = _attachment_type(attach)
     if kind == "FILE":
         name = _attr(attach, "name", "")
         return f"[файл {name}]" if name else "[файл]"
@@ -132,30 +137,52 @@ def forward_content(msg):
     return msg
 
 
-def media_kind(msg) -> str:
-    """Что во вложении: фото, видео, голосовое — или ничего."""
-    for attach in _attr(forward_content(msg), "attaches", []) or []:
-        kind = _enum_value(_attr(attach, "type", "")).upper()
-        if kind == "PHOTO":
-            return "photo"
-        if kind == "VIDEO":
-            return "video"
-        if kind == "AUDIO":
-            return "voice"
-        if kind == "FILE":
-            return "file"
-    return ""
+def _photo_id(attach):
+    return _attr(attach, "photo_id", _attr(attach, "photoId"))
+
+
+def _photo_url(attach) -> str:
+    return _attr(attach, "base_url", _attr(attach, "baseUrl", ""))
+
+
+def _caption(msg, content) -> str:
+    return (_attr(msg, "text") or _attr(content, "text") or "").strip()
+
+
+def _media_attachments(content) -> list:
+    return [(kind, attach) for attach in _attr(content, "attaches", [])
+            if (kind := MEDIA_KINDS.get(_attachment_type(attach)))]
+
+
+def message_content(msg) -> tuple[str, str, str]:
+    """Текст, тип и сохраняемый адрес вложения. У всех фото MAX один ID сообщения."""
+    content = forward_content(msg)
+    text = _caption(msg, content)
+    media = _media_attachments(content)
+    kind = media[0][0] if media else ""
+    message_id = _attr(msg, "id", 0)
+    address = f"{kind}:{message_id}" if kind and message_id else ""
+    raw_tags = (attachment_tag(attach) for attach in _attr(content, "attaches", []))
+    tags = list(dict.fromkeys(tag for tag in raw_tags if tag))
+    if message_id and len(media) > 1 and all(k == "photo" for k, _ in media):
+        ids = [_photo_id(photo) for _, photo in media]
+        # Без ID нельзя безопасно открыть снимок после изменения порядка вложений.
+        # В таком сообщении остаётся прежняя ссылка на первое фото.
+        if all(type(i) is int for i in ids):
+            kind = "album"
+            address = "album:" + ",".join(f"{message_id}/{i}" for i in ids)
+            tags[tags.index("[фото]")] = f"[фото: {len(ids)}]"
+    if text:
+        tags.append(text)
+    return " ".join(tags), kind, address
 
 
 def describe_message(msg) -> str:
-    """Текст сообщения; для вложений — пометка, как у стороны Telegram."""
-    content = forward_content(msg)
-    text = (_attr(msg, "text") or _attr(content, "text") or "").strip()
-    tags = [t for t in (attachment_tag(a) for a in _attr(content, "attaches", []) or []) if t]
-    tag = " ".join(dict.fromkeys(tags))
-    if tag and text:
-        return f"{tag} {text}"
-    return tag or text
+    return message_content(msg)[0]
+
+
+def media_kind(msg) -> str:
+    return message_content(msg)[1]
 
 
 def presence_name(presence) -> str:
@@ -633,9 +660,9 @@ class MaxSide:
                     return                      # отправлено самим мостом
                 if not self.cfg.mirror_outgoing:
                     return
-            text = describe_message(message)
+            text, kind, attach = message_content(message)
             log.debug("событие MAX: сообщение %s в чате %s, %s",
-                      _attr(message, "id", "?"), chat_id, media_kind(message) or "текст")
+                      _attr(message, "id", "?"), chat_id, kind or "текст")
             if not text:
                 return
             chat = await self._chat(chat_id)
@@ -645,9 +672,6 @@ class MaxSide:
                 sender = "Я"
             elif self.cfg.show_sender_in_groups and not private:
                 sender = self._user_name(await self._user(sender_id)) or ""
-            kind = media_kind(message)
-            attach = (f"{kind}:{_attr(message, 'id', 0)}"
-                      if kind in ("photo", "video", "voice", "file") else "")
             shown = await self.on_message(to_peer(chat_id), sender, text, ts, 0, attach=attach,
                                           message_id=_attr(message, "id", 0),
                                           source_ts=int(_attr(message, "time", 0) or 0),
@@ -745,8 +769,7 @@ class MaxSide:
         media = []
         chat_id = from_peer(peer_id)
         for attach in _attr(content, "attaches", []) or []:
-            kind = {"PHOTO": "photo", "VIDEO": "video", "AUDIO": "voice", "FILE": "file"}.get(
-                _enum_value(_attr(attach, "type", "")).upper())
+            kind = MEDIA_KINDS.get(_attachment_type(attach))
             if not kind:
                 continue
             size = int(_attr(attach, "size", 0) or 0)
@@ -821,7 +844,8 @@ class MaxSide:
         self._remember_own(from_peer(peer_id), message_id)
         if not message_id:
             return None
-        return SentMessage(message_id, message_id, describe_message(message), media_kind(message))
+        text, kind, attach = message_content(message)
+        return SentMessage(message_id, message_id, text, kind, attach=attach)
 
     async def set_typing(self, peer_id: int, active: bool) -> None:
         return None                        # PyMax этого не умеет
@@ -937,12 +961,12 @@ class MaxSide:
             when = dt.datetime.fromtimestamp(_seconds(_attr(msg, "time", 0)), dt.timezone.utc)
             if since is not None and when < since:
                 break
-            text = describe_message(msg)
+            text, media, attach = message_content(msg)
             if not text:
                 continue
             who, mine = await self._who(msg, kind == "user", chat_name)
             items.append(HistoryItem(when, who, text, int(_attr(msg, "id", 0) or 0),
-                                     media_kind(msg), outgoing=mine))
+                                     media, outgoing=mine, attach=attach))
         items.reverse()
         return items
 
@@ -958,14 +982,12 @@ class MaxSide:
                 break
             if self.me_id and int(_attr(msg, "sender", 0) or 0) == self.me_id:
                 continue
-            text = describe_message(msg)
+            text, _, attach = message_content(msg)
             if not text:
                 continue
             sender = "" if private else (self._user_name(
                 await self._user(int(_attr(msg, "sender", 0) or 0))) or "?")
             message_id = _attr(msg, "id", 0)
-            kind = media_kind(msg)
-            attach = f"{kind}:{message_id}" if kind in ("photo", "video", "voice", "file") else ""
             out.append(MissedMessage(ts, sender, text, message_id, attach, self.mentions_me(msg),
                                      source_ts=int(_attr(msg, "time", 0) or 0)))
         out.reverse()
@@ -979,37 +1001,35 @@ class MaxSide:
         kind = self._kind(chat) if chat is not None else "chat"
         chat_name = await self._chat_title(chat, kind) if chat is not None else str(chat_id)
         out: list[dict] = []
-        for msg in await self._fetch(chat_id, min(count or cap, cap), interactive=True):
+        messages = await self._fetch(chat_id, min(count or cap, cap), interactive=True)
+        for msg in reversed(messages):
             when = dt.datetime.fromtimestamp(_seconds(_attr(msg, "time", 0)), dt.timezone.utc)
             if since is not None and when < since:
-                break
-            who, mine = await self._who(msg, kind == "user", chat_name)
-            media = media_kind(msg)
-            attach = self._first_media(msg)
-            fetch = thumb = None
-            seconds = 0
-            name = ""
-            if media == "photo":
-                fetch = (lambda a=attach: self._download(_attr(a, "base_url", "")))
-            elif media:
-                seconds = int(_attr(attach, "duration", 0) or 0)
-                if media == "video":
-                    thumb = (lambda a=attach: self._download(_attr(a, "thumbnail", "")))
-                    fetch = (lambda m=msg, a=attach: self._download_video(chat_id, m, a))
-                else:
-                    fetch = (lambda a=attach: self._download(_attr(a, "url", "")))
-            text = (_attr(msg, "text", "") or "").strip()
-            if not text and not media:
-                text = describe_message(msg)
-            if not text and not media:
                 continue
-            out.append({
-                "when": when.astimezone().strftime("%H:%M"), "who": who, "text": text,
-                "mine": mine, "kind": media, "raw": None, "fetch": fetch, "thumb": thumb,
-                "seconds": seconds, "name": name,
-            })
-        out.reverse()
-        log.info("страница MAX: собрано %d сообщений, из них с вложениями %d",
+            who, mine = await self._who(msg, kind == "user", chat_name)
+            content = forward_content(msg)
+            attachments = _media_attachments(content)
+            text = _caption(msg, content)
+            if not text and not attachments:
+                text = describe_message(msg)
+            if not text and not attachments:
+                continue
+            for media, attach in attachments or [("", None)]:
+                fetch = thumb = None
+                if media == "photo":
+                    fetch = lambda a=attach: self._download(_photo_url(a), max_media_bytes)
+                elif media == "video":
+                    thumb = lambda a=attach: self._download(_attr(a, "thumbnail", ""), max_media_bytes)
+                    fetch = lambda m=msg, a=attach: self._download_video(chat_id, m, a, max_media_bytes)
+                elif media == "voice":
+                    fetch = lambda a=attach: self._download(_attr(a, "url", ""), max_media_bytes)
+                out.append({
+                    "when": when.astimezone().strftime("%H:%M"), "who": who, "text": text,
+                    "mine": mine, "kind": media, "raw": None, "fetch": fetch, "thumb": thumb,
+                    "seconds": int(_attr(attach, "duration", 0) or 0), "name": "",
+                })
+                text = ""
+        log.info("страница MAX: собрано %d строк, из них с вложениями %d",
                  len(out), sum(1 for r in out if r["kind"]))
         return out
 
@@ -1020,25 +1040,36 @@ class MaxSide:
         for msg in await self._fetch(chat_id, 200, interactive=True):
             if len(out) >= count:
                 break
-            if media_kind(msg) != "photo":
-                continue
-            raw = await self._download(_attr(self._first_media(msg), "base_url", ""))
-            if raw:
-                out.append((raw, (_attr(msg, "text", "") or "").strip()))
+            content = forward_content(msg)
+            caption = _caption(msg, content)
+            for kind, photo in _media_attachments(content):
+                if kind != "photo":
+                    continue
+                raw = await self._download(_photo_url(photo))
+                if raw:
+                    out.append((raw, caption))
+                    caption = ""
+                    if len(out) == count:
+                        return out
         return out
 
-    async def photo_bytes(self, peer_id: int, message_id: int) -> bytes | None:
-        """Снимок из сообщения MAX по его номеру."""
+    async def photo_bytes(self, peer_id: int, message_id: int, photo_id: int | None = None) -> bytes | None:
+        """Снимок по ID вложения; старые ссылки указывают на первое фото или кадр видео."""
         chat_id = from_peer(peer_id)
         try:
             msg = await self.client.get_message(chat_id, message_id)
         except Exception as exc:
             log.warning("MAX: сообщение %s в чате %s не нашлось: %s", message_id, chat_id, exc)
             return None
-        attach = self._first_media(msg) if msg is not None else None
-        kind = _enum_value(_attr(attach, "type", "")).upper() if attach is not None else ""
+        if photo_id is not None:
+            for kind, photo in _media_attachments(forward_content(msg)):
+                if kind == "photo" and _photo_id(photo) == photo_id:
+                    return await self._download(_photo_url(photo))
+            return None
+        attach = self._first_media(msg)
+        kind = _attachment_type(attach)
         if kind == "PHOTO":
-            return await self._download(_attr(attach, "base_url", "") or "")
+            return await self._download(_photo_url(attach))
         if kind == "VIDEO":
             return await self._download(_attr(attach, "thumbnail", "") or "")
         return None
@@ -1164,18 +1195,18 @@ class MaxSide:
     @staticmethod
     def _first_media(msg):
         for attach in _attr(forward_content(msg), "attaches", []) or []:
-            if _enum_value(_attr(attach, "type", "")).upper() in ("PHOTO", "VIDEO", "AUDIO"):
+            if _attachment_type(attach) in ("PHOTO", "VIDEO", "AUDIO"):
                 return attach
         return None
 
-    async def _download_video(self, chat_id: int, msg, attach) -> bytes | None:
+    async def _download_video(self, chat_id: int, msg, attach, max_bytes: int = 0) -> bytes | None:
         try:
             request = await self.client.get_video_by_id(
                 chat_id, int(msg.id), int(_attr(attach, "video_id", 0) or 0))
         except Exception:
             log.debug("MAX: ссылка на видео не получена", exc_info=True)
             return None
-        return await self._download(_attr(request, "url", "") or "")
+        return await self._download(_attr(request, "url", "") or "", max_bytes)
 
     async def _download(self, url: str, max_bytes: int = 0) -> bytes | None:
         """Скачивает вложение по ссылке из MAX."""

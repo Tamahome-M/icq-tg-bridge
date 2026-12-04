@@ -19,7 +19,7 @@ from typing import Awaitable, Callable
 
 from ..access import AccessControl
 from ..db import Contact, Storage
-from ..history import HistoryLoadError, MAX_ALBUM_PHOTOS, album_members
+from ..history import HistoryLoadError, MAX_ALBUM_PHOTOS, album_members, album_parts, photo_quote_source
 from .. import photos, profiles
 from ..videos import link_text
 from . import blocks
@@ -1459,18 +1459,25 @@ class Session:
         здесь нельзя: очередь встала бы на всё время ожидания.
         """
         members = album_members(attach)
-        if members and self.extended and not self.photo_albums:
-            # Older TeleMotoMax can open one photo per message. Only the last
-            # frame acknowledges the original queue row, as for multipart text.
-            for index, member in enumerate(members):
-                last = index == len(members) - 1
+        quotes = self.quote_enabled(uin)
+        if quotes and not message_id and row_id:
+            message_id = self.server.storage.pending_message_id(row_id)
+        if members and (not message_id or "/" not in members[0]):
+            # Telegram read markers use the last message in the album.
+            message_id = photo_quote_source(members[0])
+        limit = MAX_ALBUM_PHOTOS if self.photo_albums else 1
+        if self.extended and len(members) > limit:
+            # Only the last photo group acknowledges the original queue row,
+            # just as for multipart text.
+            for index, part in enumerate(album_parts(members, limit)):
+                start = index * limit
+                last = start + limit >= len(members)
+                source = photo_quote_source(members[start], continuation=True) if index else message_id
                 if not await self.deliver(uin, text if index == 0 else "[фото]", wait_ack,
                                           row_id if last else None, url if index == 0 else "",
-                                          member, int(member[6:]), silent, outgoing_at):
+                                          part, source, silent, outgoing_at):
                     return False
             return True
-        if members:
-            message_id = int(members[0][6:])  # quote anchor; queue/read marker is the last ID
         text = self.video_link_text(uin, text, attach)
         parts = _split_text(text, self.server.max_message_chars)
         # Это отправка, не доставка: доставку по каналу 2 подтверждает сам
@@ -1485,7 +1492,7 @@ class Session:
         # Вложение — только расширенному клиенту: TLV после тела сообщения с
         # токеном, по которому он потом попросит снимок. Обычному Jimm
         # ничего не добавляем — он получит пометку [фото] в тексте, как и было.
-        ref = self.server.message_ref(uin, message_id or (self.server.storage.pending_message_id(row_id) if row_id else 0)) if self.quote_enabled(uin) else b""
+        ref = self.server.message_ref(uin, message_id) if quotes else b""
         ref_tlv = tlv(C.TLV_TMM_MESSAGE_REF, ref) if ref else b""
         if outgoing_at and self.outgoing_copies:
             ref_tlv += tlv(C.TLV_TMM_OUTGOING, struct.pack(">I", outgoing_at & 0xffffffff))
