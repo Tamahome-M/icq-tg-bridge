@@ -65,9 +65,13 @@ def run(work, classes):
     stubs = make_stubs()
     stubs.pop("jimm/ChatTextList.java")
     stubs["javax/microedition/lcdui/Canvas.java"] = stubs["javax/microedition/lcdui/Canvas.java"].replace(
-        "public void repaint(){}", "public void repaint(){}public void repaint(int x,int y,int w,int h){}")
+        "public void repaint(){}", "public void repaint(){}public void repaint(int x,int y,int w,int h){}"
+        "public boolean isDoubleBuffered(){return false;}")
     stubs["javax/microedition/lcdui/Image.java"] = stubs["javax/microedition/lcdui/Image.java"].replace(
-        "public class Image {", "public class Image {public int getHeight(){return 12;}public int getWidth(){return 12;}")
+        "public class Image {", """public class Image {
+ public static boolean rejectBuffer; public static int bufferAllocations;
+ public static Image createImage(int w,int h){bufferAllocations++;if(rejectBuffer)throw new OutOfMemoryError();return new Image();}
+ public Graphics getGraphics(){return new Graphics();}public int getHeight(){return 12;}public int getWidth(){return 12;}""")
     stubs["DrawControls/ImageList.java"] = stubs["DrawControls/ImageList.java"].replace(
         "elementAt(int i){return null;}", "elementAt(int i){return new javax.microedition.lcdui.Image();}")
     stubs["javax/microedition/rms/RecordStore.java"] = stubs["javax/microedition/rms/RecordStore.java"].replace(

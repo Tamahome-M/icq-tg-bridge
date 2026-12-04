@@ -20,7 +20,7 @@ from typing import Awaitable, Callable
 from ..access import AccessControl
 from ..db import Contact, Storage
 from ..history import HistoryLoadError, MAX_ALBUM_PHOTOS, album_members
-from .. import profiles
+from .. import photos, profiles
 from ..videos import link_text
 from . import blocks
 from . import const as C
@@ -1973,11 +1973,21 @@ class Session:
             # «Фото боком» — те же флаги, что у ролика: 0x20 всегда, 0x10 никогда.
             rotate = "always" if flags & 0x20 else ("never" if flags & 0x10 else "auto")
             got = await self.server.attachment(token, rotate)
+            size_note = ""
+            if got is not None and flags & C.BART_PHOTO_SMALL:
+                # The provider has already applied the phone's rotation and size limits.
+                # Limit decoded pixels too for a handset that could not open that JPEG.
+                preview = photos.shrink(got, 96, 96, len(got))
+                if preview:
+                    got, width, height = preview
+                    size_note = f", копия для малой памяти {width}×{height}"
+                else:
+                    got = None
             if got is None:
                 log.info("снимок по токену %s не найден или не скачался", token[:4].hex())
                 await self.send_error(C.SSBI, 0x0001, s.request_id)
                 return
-            log.info("снимок для %s отдан: %d байт", self.server.name_of(target), len(got))
+            log.info("снимок для %s отдан: %d байт%s", self.server.name_of(target), len(got), size_note)
             await self.send_snac(C.SSBI, C.SSBI_ICQ_REPLY,
                                  blocks.icon_reply(int(target), token, got, C.BART_PHOTO),
                                  request_id=s.request_id)

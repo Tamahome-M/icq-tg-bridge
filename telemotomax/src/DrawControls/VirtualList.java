@@ -88,6 +88,7 @@ class VirtualCanvas extends Canvas implements Runnable
 	protected void hideNotify()
 	{
 		cancelKeyRepeatTask();
+		VirtualList.releasePaintBuffer();
 //#sijapp cond.if target!="RIM" & target!="DEFAULT"#
 		currentControl.resetUiState();
 //#sijapp cond.end#		
@@ -1775,6 +1776,15 @@ public abstract class VirtualList
 	}
 
 	static private Image bDIimage = null;
+	private static boolean bufferUnavailable;
+
+	// Canvas paint, pointer and hide callbacks are serialized on the LCDUI thread.
+	// A separate photo canvas needs the same heap for its decoded bitmap.
+	static void releasePaintBuffer()
+	{
+		bDIimage = null;
+		bufferUnavailable = false;
+	}
 
 	// TeleMotoMax: для «О программе» — рисует ли телефон сам через буфер
 	// или Jimm держит свой полноэкранный Image и копирует его при каждой
@@ -1789,23 +1799,23 @@ public abstract class VirtualList
 	{
 		if (dontRepaint) return;
 
-		if (virtualCanvas.isDoubleBuffered())
-		{
-			paintAllOnGraphics(g, DMS_DRAW, -1, -1);
-		}
-		else
+		if (!virtualCanvas.isDoubleBuffered() && !bufferUnavailable)
 		{
 			try
 			{
 				if (bDIimage == null) bDIimage = Image.createImage(getWidthInternal(), getHeightInternal());
 				paintAllOnGraphics(bDIimage.getGraphics(), DMS_DRAW, -1, -1);
 				g.drawImage(bDIimage, 0, 0, Graphics.TOP | Graphics.LEFT);
+				return;
 			}
-			catch (Exception e)
+			catch (OutOfMemoryError e)
 			{
-				paintAllOnGraphics(g, DMS_DRAW, -1, -1);
+				bDIimage = null;
+				bufferUnavailable = true;
 			}
+			catch (Exception e) {}
 		}
+		paintAllOnGraphics(g, DMS_DRAW, -1, -1);
 	}
 
 	// protected void drawItemData

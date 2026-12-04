@@ -66,7 +66,9 @@ async def run(work,classes):
     if(mode==2)throw new IllegalArgumentException("simulated unsupported JPEG");
     try{
     java.awt.image.BufferedImage v=javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(b,off,length));
-    if(v==null || v.getWidth()!=176 || v.getHeight()!=132)throw new IllegalArgumentException();return new Image();
+    if(v==null)throw new IllegalArgumentException();
+    if(mode==4 && (v.getWidth()>96 || v.getHeight()>96))throw new OutOfMemoryError("bitmap exceeds test heap");
+    return new Image();
    }catch(java.io.IOException e){throw new IllegalArgumentException();}
     }finally{synchronized(Image.class){active--;}}
    }
@@ -95,6 +97,7 @@ async def run(work,classes):
   async def fetch(*args):return data
   server.fetch_attachment=fetch
   token=server.register_attachment(1000001,'photo:42')
+  second_token=server.register_attachment(1000001,'photo:43')
   await server.start();port=server._server.sockets[0].getsockname()[1];server.cfg.oscar_port=port
   try:
    for secure in (False,True):
@@ -105,7 +108,8 @@ async def run(work,classes):
     try:
      await client.connect();await client.bos(await client.login_md5_jimm());await client.drain_for(.05)
      cookie=server.new_cookie('bart')
-     process=await asyncio.create_subprocess_exec(str(work/'jdk/bin/java'),'-cp',str(directory)+os.pathsep+cp,'PhotoLoadingTest',f'127.0.0.1:{port}',cookie.hex(),token.hex(),str(directory/'photo.jpg'),'true' if secure else 'false')
+     compact='MOTOMAGX' not in (work/'src/build.properties').read_text()
+     process=await asyncio.create_subprocess_exec(str(work/'jdk/bin/java'),'-cp',str(directory)+os.pathsep+cp,'PhotoLoadingTest',f'127.0.0.1:{port}',cookie.hex(),token.hex(),str(directory/'photo.jpg'),'true' if secure else 'false',second_token.hex(),str(compact).lower())
      try:assert await asyncio.wait_for(process.wait(),20)==0
      finally:
       if process.returncode is None:
