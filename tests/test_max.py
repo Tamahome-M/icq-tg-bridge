@@ -8,7 +8,10 @@ import os
 import sys
 import tempfile
 import time
+from importlib.metadata import version
 from types import SimpleNamespace as NS
+from unittest import TestCase
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -177,6 +180,45 @@ def run_pure() -> None:
     assert maxside.presence_name(NS(seen=int(time.time() * 1000) - 300_000, status=1)) == "away"
     assert maxside.presence_name(NS(seen=int(time.time() * 1000) - 3_600_000, status=1)) == "offline"
     print("  чистые функции: ок (номера, пометки вложений, время, присутствие)")
+
+
+async def run_login_diagnostics() -> None:
+    from pymax.types.domain import LoginResponse
+
+    # A valid chat can contain a message whose payload fails validation.
+    secret = "private_message_text"
+    bad_message = {"time": NOW_MS, "type": "TEXT", "text": secret}  # missing id
+    chat = {"id": 1, "type": "CHAT", "status": "ACTIVE", "owner": 7, "lastMessage": bad_message}
+
+    async def rejected():
+        LoginResponse.model_validate({"chats": [chat], "messages": {secret: []}, "token": secret})
+
+    with tempfile.TemporaryDirectory() as work:
+        bridge = Bridge(make_cfg(work))
+        raw = FakeMax()
+        raw.start = raw.connect = rejected
+        side = bridge.max
+        side._make_client = lambda interactive: raw
+        try:
+            # Stop the retry loop after its first failure, without waiting for the retry timer.
+            async def stop_retry():
+                bridge.active["max"] = False
+
+            with patch.object(bridge, "refresh_shown_statuses", stop_retry), \
+                    TestCase().assertLogs("bridge", "WARNING") as logs:
+                await bridge._keep_network("max")
+            warning, = logs.output
+            assert "повтор подключения через" in warning, warning
+            with TestCase().assertRaises(RuntimeError) as raised:
+                await side.login()
+            for detail in (warning, str(raised.exception)):
+                assert f"PyMax {version('maxapi-python')}, LoginResponse, ошибок 2" in detail, detail
+                assert "chats[0].lastMessage.id (missing)" in detail, detail
+                assert "messages[*]" in detail and "(int_parsing)" in detail, detail
+                assert secret not in detail and "\n" not in detail, detail
+        finally:
+            await bridge.close()
+    print("  диагностика входа MAX: ок (предупреждение с повтором и консольный вход)")
 
 
 async def run_side() -> None:
@@ -445,6 +487,7 @@ async def run_reconnect() -> None:
 
 async def main() -> None:
     run_pure()
+    await run_login_diagnostics()
     await run_side()
     await run_reconnect()
     await run_bridge()

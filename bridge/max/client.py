@@ -29,6 +29,7 @@ from ..history import HistoryItem, MissedMessage, SentMessage
 from ..mentions import mentions_all
 from ..quotes import QuoteContent, QuoteMedia, QuoteError, filename, check_size, save_bytes
 from ..tg.client import Dialog, RECENTLY_SECONDS
+from .diagnostics import connect_with_diagnostics
 
 log = logging.getLogger("max")
 
@@ -410,7 +411,7 @@ class MaxSide:
             self.client = self._make_client(interactive=False)
         self._started.clear()
         self._bind_handlers()
-        self._task = asyncio.create_task(self.client.start(), name="max-client")
+        self._task = asyncio.create_task(connect_with_diagnostics(self.client.start), name="max-client")
         waiter = asyncio.create_task(self._started.wait())
         try:
             done, _ = await asyncio.wait({waiter, self._task}, timeout=START_TIMEOUT,
@@ -436,7 +437,7 @@ class MaxSide:
         """Интерактивный вход: телефон из настроек, код из SMS, при необходимости пароль."""
         self.client = self._make_client(interactive=True)
         self._bind_handlers()
-        await self.client.connect()
+        await connect_with_diagnostics(self.client.connect)
         await asyncio.wait_for(self._started.wait(), START_TIMEOUT)
         log.info("авторизация в MAX завершена")
         await self.client.close()
