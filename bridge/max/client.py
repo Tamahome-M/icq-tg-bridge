@@ -207,17 +207,39 @@ def presence_name(presence) -> str:
 
 
 def _patch_pymax_models() -> None:
-    """Сервер MAX присылает номер сообщения в уведомлении о реакции числом,
-    а модель PyMax 2.4.1 ждёт строку — каждая реакция в любом чате
-    роняла разбор кадра с трассировкой в журнал. Расширяем поле."""
+    """Совместимость с форматами реакций и стикеров, которые присылает MAX."""
     try:
         from pymax.types.events import ReactionUpdateEvent
+        # В 2.4.1 указан str, хотя MAX присылает ID сообщения числом.
         field = ReactionUpdateEvent.model_fields.get("message_id")
         if field is not None and field.annotation is str:
             field.annotation = int | str
             ReactionUpdateEvent.model_rebuild(force=True)
     except Exception:
         log.debug("модель реакций PyMax не поправилась", exc_info=True)
+
+    from pymax.types.domain import StickerAttachment
+
+    field = StickerAttachment.model_fields.get("time")
+    if field is None or not field.is_required() or field.annotation is not int:
+        return
+    from pymax.types.domain import Chat, LoginResponse, Message
+    from pymax.types.events import MessageDeleteEvent
+
+    # В PyMax 2.4.1 и 2.5.0 метка самого стикера обязательна, хотя MAX
+    # иногда её опускает. У сообщения есть своя отдельная метка времени.
+    old_default = field.default
+    field.annotation = int | None
+    field.default = None
+    try:
+        # Pydantic кэширует схемы вложенных моделей при импорте.
+        for model in (StickerAttachment, Message, Chat, LoginResponse, MessageDeleteEvent):
+            model.model_rebuild(force=True)
+    except Exception:
+        # При повторном подключении снова попытаться пересобрать все схемы.
+        field.annotation = int
+        field.default = old_default
+        raise
 
 
 class NoConsoleCode:

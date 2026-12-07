@@ -182,6 +182,40 @@ def run_pure() -> None:
     print("  чистые функции: ок (номера, пометки вложений, время, присутствие)")
 
 
+def run_sticker_without_time() -> None:
+    from pydantic import ValidationError
+    from pymax.types.domain import LoginResponse, Message, StickerAttachment
+    from pymax.types.events import MessageDeleteEvent
+
+    with tempfile.TemporaryDirectory() as work, patch("pymax.Client"):
+        side = MaxSide(make_cfg(work), None)
+        side._make_client(interactive=False)
+        side._make_client(interactive=True)  # Повторный вызов при следующем входе.
+
+    sticker = {"_type": "STICKER", "stickerId": 42, "width": 64, "height": 64,
+               "url": "https://example.org/sticker", "stickerType": "IMAGE", "audio": False}
+    msg = {"id": 10, "time": NOW_MS, "type": "USER", "attaches": [sticker]}
+    chat = {"id": 7, "type": "CHAT", "status": "ACTIVE", "owner": 2, "lastMessage": msg}
+    login = LoginResponse.model_validate({"chats": [chat], "messages": {7: [msg]}})
+    forwarded = Message.model_validate({**msg, "attaches": [],
+                                        "link": {"type": "FORWARD", "chatId": 7, "message": msg}})
+    deleted = MessageDeleteEvent.model_validate({"chat": chat, "messageIds": [10]})
+    assert describe_message(forwarded) == "[стикер]"
+    for parsed in (login.chats[0].last_message, login.messages[7][0], Message.model_validate(msg),
+                   deleted.chat.last_message):
+        item, = parsed.attaches
+        assert isinstance(item, StickerAttachment) and item.sticker_id == 42
+        assert item.time is None and parsed.time == NOW_MS
+        assert describe_message(parsed) == "[стикер]"
+
+    assert StickerAttachment.model_validate({**sticker, "time": 17}).time == 17
+    with TestCase().assertRaises(ValidationError):
+        Message.model_validate({key: value for key, value in msg.items() if key != "time"})
+    with TestCase().assertRaises(ValidationError):
+        Message.model_validate({**msg, "attaches": [{**sticker, "time": "invalid"}]})
+    print("  стикер без времени: ок (вход, сообщение, пересылка и событие чата)")
+
+
 async def run_login_diagnostics() -> None:
     from pymax.types.domain import LoginResponse
 
@@ -487,6 +521,7 @@ async def run_reconnect() -> None:
 
 async def main() -> None:
     run_pure()
+    run_sticker_without_time()
     await run_login_diagnostics()
     await run_side()
     await run_reconnect()
