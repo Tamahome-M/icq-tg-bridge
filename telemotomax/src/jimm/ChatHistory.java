@@ -81,8 +81,8 @@ class MessData
 		return (rowData & 0xFFFFFF);
 	}
 
-	void setAudioLink() { rowData |= 0x1000000; }
-	boolean hasAudioLink() { return (rowData & 0x1000000) != 0; }
+	void setMusic() { rowData |= 0x1000000; }
+	boolean isMusic() { return (rowData & 0x1000000) != 0; }
 	
 	public int getMessId()
 	{
@@ -348,7 +348,7 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 		else if (c == cmdFullAudio)
 		{
 			MessData md = messAt(textList.getCurrTextIndex());
-			if (md != null && md.hasAudioLink()) VideoLink.open(md.videoUrl);
+			if (md != null && md.isMusic() && md.videoUrl != null) VideoLink.open(md.videoUrl);
 		}
 		else if (c == cmdRecordVoice)
 		{
@@ -542,11 +542,11 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 	public void vlItemClicked(VirtualList sender)
 	{
 		MessData md = messAt(textList.getCurrTextIndex());
-		if (md != null && md.hasAudioLink())
+		if (md != null && md.isMusic())
 		{
-			if (md.attach != null && md.attachKind == 3)
+			if (md.attach != null && VideoLink.canPlayAudio(md.attachKind, md.isMusic()))
 				MediaPlayer.showVoice(contact.getStringValue(ContactItem.CONTACTITEM_UIN), md.attach, this);
-			else VideoLink.open(md.videoUrl);
+			else if (md.videoUrl != null) VideoLink.open(md.videoUrl);
 		}
 		else if (md != null && (md.videoUrl != null || md.attachKind == 2))
 			VideoMenu.show(contact.getStringValue(ContactItem.CONTACTITEM_UIN), md.attach, md.videoUrl, this);
@@ -597,11 +597,11 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 				textList.addCommandEx(HistoryViewer.cmdThread, VirtualList.MENU_TYPE_RIGHT);
 			if (md.attach != null && (md.attachKind == 1 || md.attachKind == 2))
 				textList.addCommandEx(cmdShowPhoto, VirtualList.MENU_TYPE_RIGHT);
-			if (md.hasAudioLink())
+			if (md.isMusic() && md.videoUrl != null)
 				textList.addCommandEx(cmdFullAudio, VirtualList.MENU_TYPE_RIGHT);
 			else if (md.videoUrl != null || (md.attach != null && md.attachKind == 2))
 				textList.addCommandEx(cmdPlayVideo, VirtualList.MENU_TYPE_RIGHT);
-			if (md.attach != null && md.attachKind == 3)
+			if (md.attach != null && VideoLink.canPlayAudio(md.attachKind, md.isMusic()))
 				textList.addCommandEx(cmdPlayVoice, VirtualList.MENU_TYPE_RIGHT);
 //#sijapp cond.if modules_CAMERA="true"#
 			if (md.attach != null && md.attachKind == 4)
@@ -804,7 +804,7 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 			md.thread = thread;
 			int linkStart = VideoLink.start(message);
 			md.videoUrl = VideoLink.url(message, linkStart);
-			if (VideoLink.isAudio(message, linkStart)) md.setAudioLink();
+			if (VideoLink.isAudio(message, linkStart)) md.setMusic();
 			if (md.videoUrl == null && attachKind == 2 && url.length() > 0) md.videoUrl = url;
 			md.messageRef = messageRef;
 			getMessData().addElement(md);

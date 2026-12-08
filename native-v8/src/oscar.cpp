@@ -324,6 +324,22 @@ ContactRecord presence(const Snac &s) {
     }
     return c;
 }
+static void readMusicMarker(MessageRecord &m) {
+    static const std::string prefix = "[аудио](";
+    if (m.kind != 4 || m.text.compare(0, prefix.size(), prefix) != 0)
+        return;
+    size_t line = m.text.find('\n');
+    size_t end = line == std::string::npos ? m.text.size() : line;
+    if (end <= prefix.size() || m.text[end - 1] != ')')
+        return;
+    const std::string url = m.text.substr(prefix.size(), end - prefix.size() - 1);
+    if (!url.empty() && ((url.compare(0, 7, "http://") && url.compare(0, 8, "https://")) ||
+                         url.find_first_of(" \r\t") != std::string::npos))
+        return;
+    m.music = true;
+    m.url = url;
+    m.text.erase(0, line == std::string::npos ? end : line + 1);
+}
 MessageRecord incoming(const Snac &s, std::string &ack, const std::string &e) {
     Reader r(s.data);
     MessageRecord m;
@@ -403,6 +419,7 @@ MessageRecord incoming(const Snac &s, std::string &ack, const std::string &e) {
             m.delivery = 1;
         }
     }
+    readMusicMarker(m);
     return m;
 }
 void history(const std::string &data, uint32_t who, std::vector<MessageRecord> &rows, bool &more) {
@@ -431,6 +448,7 @@ void history(const std::string &data, uint32_t who, std::vector<MessageRecord> &
             m.discussionUin = r.u32();
         if (flag & 32)
             m.nativeId = r.bytes(8);
+        readMusicMarker(m);
         rows.push_back(m);
         if (rows.size() > 200)
             throw Error("Слишком много сообщений истории");

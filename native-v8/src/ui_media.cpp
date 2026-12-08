@@ -208,6 +208,7 @@ void Window::requestMedia(unsigned kind, unsigned photoIndex) {
               : kind == 3 ? Command::Voice
                           : Command::File);
     c.uin = m->uin;
+    const bool musicPreview = kind == 3 && m->music;
     c.token = m->token.substr(photoIndex * 16, 16);
     c.nativeId = m->nativeId;
     c.requestId = client_.nextRequestId();
@@ -231,12 +232,14 @@ void Window::requestMedia(unsigned kind, unsigned photoIndex) {
         if (kind == 1 || kind == 2)
             mediaRequests_[c.requestId] = MediaCache::requestKey(c);
         pendingUin_[c.requestId] = c.uin;
-        showTransfer(c.requestId, c.uin, attachmentType(kind, false), QString::null, false);
+        const QString title = musicPreview ? u("Фрагмент аудио") : attachmentType(kind, false);
+        showTransfer(c.requestId, c.uin, title, QString::null, false);
         view().directory = kind == 1 ? "photo" : kind == 2 ? "video" : kind == 3 ? "voice" : "file";
-        view().status = u(kind == 1   ? "Загрузка фото..."
-                          : kind == 2 ? "Мост готовит видео..."
-                          : kind == 3 ? "Мост готовит голосовое..."
-                                      : "Скачиваю файл...");
+        view().status = u(kind == 1      ? "Загрузка фото..."
+                          : kind == 2    ? "Мост готовит видео..."
+                          : musicPreview ? "Мост готовит фрагмент..."
+                          : kind == 3    ? "Мост готовит голосовое..."
+                                         : "Скачиваю файл...");
         update();
     }
 }

@@ -64,7 +64,8 @@ void Window::activateSelected() {
         if (!m)
             return;
         const bool historyView = view().kind == View::History;
-        const char *action = (m->kind == 2 || !m->url.empty()) ? "video-menu"
+        const char *action = (m->kind == 2 || m->hasVideoUrl()) ? "video-menu"
+                             : m->music                        ? "voice"
                              : !historyView                    ? ""
                              : m->kind == 1                    ? "photo"
                              : m->kind == 3                    ? "voice"

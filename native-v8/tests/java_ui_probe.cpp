@@ -545,6 +545,35 @@ class UiProbe {
                                              : "file") >= 0,
                     "history token exposes just quote-paste and matching media actions");
         }
+        m = message(id, 4);
+        m.music = true;
+        m.text = "[аудио Music.mp3]";
+        m.token = std::string(16, 'm');
+        w.connectionState_ = Event::Online;
+        for (unsigned page = 0; page < 2; ++page) {
+            for (unsigned linked = 0; linked < 2; ++linked) {
+                m.url = linked ? "https://bridge.test/a/music" : "";
+                if (page)
+                    history(w, m, false);
+                else
+                    chat(w, m);
+                require(w.messageText(m).find(QString::fromUtf8("[файл]")) < 0,
+                        "music caption is not duplicated as a document");
+                w.messageMenu();
+                require(index(w, "voice") >= 0 && index(w, "file") >= 0 &&
+                            (index(w, "audio-browser") >= 0) == bool(linked) &&
+                            index(w, "video-menu") < 0,
+                        "music provides preview, original download and optional browser action");
+                submitted.clear();
+                choose(w, linked ? "voice" : "file");
+                require(submitted.size() == 1 && submitted.back().token == m.token &&
+                            submitted.back().type == (linked ? Command::Voice : Command::File),
+                        "preview and original request use the selected music token");
+                w.pending_.clear();
+                w.pendingUin_.clear();
+                reset(w);
+            }
+        }
         m = message(id, 1);
         m.token = std::string(16, 'a') + std::string(16, 'b') + std::string(16, 'c');
         w.connectionState_ = Event::Online;

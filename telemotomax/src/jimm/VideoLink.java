@@ -21,6 +21,8 @@ public final class VideoLink
 			else if (isAudio(text, start)) from = start + AUDIO_PREFIX.length();
 			else { start = text.indexOf('[', start + 1); continue; }
 			int end = text.indexOf(')', from);
+			// The bridge still marks a playable music file when its HTTP server is disabled.
+			if (end == from && isAudio(text, start)) return start;
 			if (end > from && end - from <= 2048)
 			{
 				boolean valid = text.startsWith("http://", from) || text.startsWith("https://", from);
@@ -38,7 +40,13 @@ public final class VideoLink
 
 	static boolean isAudio(String text, int start)
 	{
-		return start >= 0 && text.startsWith(AUDIO_PREFIX, start);
+		// The bridge puts this field before the entire caption (including the history header).
+		return start == 0 && text.startsWith(AUDIO_PREFIX);
+	}
+
+	static boolean canPlayAudio(int kind, boolean music)
+	{
+		return kind == 3 || (kind == 4 && music);
 	}
 
 	public static int end(String text)
@@ -54,7 +62,10 @@ public final class VideoLink
 
 	static String url(String text, int start)
 	{
-		return start < 0 ? null : text.substring(text.indexOf('(', start) + 1, text.indexOf(')', start));
+		if (start < 0) return null;
+		int from = text.indexOf('(', start) + 1;
+		int end = text.indexOf(')', from);
+		return end > from ? text.substring(from, end) : null;
 	}
 
 	/** The browser URL belongs in VideoMenu, ordinary caption links stay visible. */

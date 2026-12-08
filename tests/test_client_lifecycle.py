@@ -161,6 +161,11 @@ public class ChatTextList {
  public static int getInOutColor(boolean incoming) {return 0;}
 }
 """,
+    "jimm/FileDownloader.java": """
+package jimm;
+public class FileDownloader { public static byte[] downloadedToken;
+ public static void show(String uin,byte[] token,JimmScreen back) {downloadedToken=token;} }
+""",
     "jimm/MediaPlayer.java": """
 package jimm;
 public class MediaPlayer { public static String playedUin; public static byte[] playedToken; public static JimmScreen playedBack;

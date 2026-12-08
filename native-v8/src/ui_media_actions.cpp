@@ -220,7 +220,7 @@ bool Window::activateMedia(const Row &chosen) {
         requestMedia(action == "video" ? 2 : action == "voice" ? 3 : 4);
         return true;
     }
-    if (action == "video-browser") {
+    if (action == "video-browser" || action == "audio-browser") {
         const MessageRecord *message = selectedMessage();
         std::string url = message ? message->url : "";
         if (view().context == "video-choice")

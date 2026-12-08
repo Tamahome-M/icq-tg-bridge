@@ -86,6 +86,29 @@ public final class HistoryVideoMenuTest {
         set(viewer,"tokens",vector(null));viewer.vlCursorMoved(history);viewer.vlItemClicked(history);
         check(history.commands.contains(full)&&!history.commands.contains(voice)&&audioUrl.equals(Jimm.openedUrl),
                 "standalone full-audio link did not open");
+        if (HistoryVideoMenuTest.class.getResource("/jimm/CameraShot.class") != null) {
+            javax.microedition.lcdui.Command save = (javax.microedition.lcdui.Command)commands.getField("cmdGetFile").get(null);
+            set(viewer,"tokens",vector(token));set(viewer,"kinds",new byte[]{20});
+            String caption = "[07.10 13:08] Автор: Трек";
+            check(((Integer)append.invoke(null,new Object[]{history,"[аудио]()\n"+caption,4,0})).intValue() == 0
+                    && JimmUI.bodies.contains("Трек"), "preview without browser leaked its marker in history");
+            check(((Integer)append.invoke(null,new Object[]{history,"Документ с подписью [аудио]()",4,0})).intValue() == -1,
+                    "literal music marker in a document caption enabled preview");
+            for (String link : new String[]{audioUrl, null}) {
+                set(viewer,"videoUrls",vector(link));viewer.vlCursorMoved(history);
+                check(history.commands.contains(save) && history.commands.contains(voice)
+                        && history.commands.contains(full) == (link != null), "V8 audio menu lost an action");
+                Jimm.openedUrl=null;MediaPlayer.playedToken=null;viewer.vlItemClicked(history);
+                check(MediaPlayer.playedToken==token && Jimm.openedUrl==null, "selecting V8 music did not start preview");
+                viewer.commandAction(save,null);
+                check(jimm.FileDownloader.downloadedToken==token, "Save lost the original file token");
+            }
+            set(viewer,"kinds",new byte[]{4});viewer.vlCursorMoved(history);
+            check(history.commands.contains(save) && !history.commands.contains(voice) && !history.commands.contains(full),
+                    "ordinary files must offer only downloading");
+            set(viewer,"kinds",new byte[]{3});viewer.vlCursorMoved(history);
+            check(!history.commands.contains(save) && history.commands.contains(voice), "Save leaked onto a voice message");
+        }
         System.out.println("PASS: server history hides video URLs, shows both choices and waits for explicit selection");
     }
 }

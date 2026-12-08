@@ -1081,7 +1081,7 @@ class Session:
                   9: "voice_kbps", 10: "voice_seconds", 11: "photo_max_kb",
                   12: "video_max_kb", 13: "roster_limit", 17: "max_roster_limit",
                   18: "express_roster_limit", 21: "video_codec",
-                  22: "video_max_mb", 23: "bart_parts16"}
+                  22: "video_max_mb", 23: "bart_parts16", 24: "audio_actions"}
     # Не «Медиа», а выключатели сетей с телефона (TeleMotoMax 0.71+ — eXpress,
     # 0.73+ — все): 1 — включена, 2 — выключена; нет пары — как в мосту.
     NETWORK_KEYS = {14: "express", 15: "max", 16: "telegram"}
@@ -1421,23 +1421,28 @@ class Session:
         owner = self.server.session if self.service_only else self
         if owner is None or not owner.extended:
             return text, attach
-        # У V8 есть «Скачать файл». V3/Light умеют принимать звук через BART_VOICE.
-        if (owner.profile_name == "v8" or owner.media.get("bart_parts16")
+        # Старый V8 знает только «Скачать файл». У нового V8 один токен
+        # для фрагмента и оригинала, даже если мини-сервер ссылок выключен.
+        audio_actions = self.audio_actions
+        if not audio_actions and (owner.profile_name == "v8" or owner.media.get("bart_parts16")
                 or (owner.device and profiles.matches(profiles.BUILTIN["v8"], owner.device))):
             return text, "file:" + attach[6:]
-        if not self.server.audio_link:
-            return text, attach
+        url = ""
         try:
-            url = self.server.audio_link(uin, attach)
+            if self.server.audio_link:
+                url = self.server.audio_link(uin, attach)
         except Exception:
             log.warning("не удалось сохранить ссылку на %s", attach, exc_info=True)
-            return text, attach
-        if url:
-            if (owner.tmm_version or (0, 0)) >= (1, 37):
-                text = f"[аудио]({url})\n{text}"
-            else:
-                text = f"{text}\nПолная запись: {url}"
+        if audio_actions or (url and (owner.tmm_version or (0, 0)) >= (1, 37)):
+            text = f"[аудио]({url})\n{text}"
+        elif url:
+            text = f"{text}\nПолная запись: {url}"
         return text, attach
+
+    @property
+    def audio_actions(self) -> bool:
+        owner = self.server.session if self.service_only else self
+        return owner is not None and owner.media.get("audio_actions") == 1
 
     def video_link_text(self, uin: int, text: str, attach: str) -> str:
         # История может идти по служебному соединению без сведений о телефоне.
@@ -1503,7 +1508,14 @@ class Session:
                     return False
             return True
         text, attach = self.phone_media(uin, text, attach)
-        parts = _split_text(text, self.server.max_message_chars)
+        music_marker = attach.startswith("audio:") and text.startswith("[аудио](")
+        limit = self.server.max_message_chars
+        if music_marker and text.find("\n") >= limit:
+            # Телефон разбирает ссылку целиком, в том числе при коротком лимите подписи.
+            marker, _, caption = text.partition("\n")
+            parts = [marker] + (_split_text(caption, limit) if caption else [])
+        else:
+            parts = _split_text(text, limit)
         # Это отправка, не доставка: доставку по каналу 2 подтверждает сам
         # телефон (строка «телефон подтвердил» ниже), по каналу 1 подтверждений
         # нет вовсе — там «ушло в сокет» и есть всё, что мы знаем.
@@ -1527,13 +1539,7 @@ class Session:
             token = blocks.attachment_tokens(attach, lambda item: self.server.register_attachment(uin, item),
                                              self.photo_albums)
             if token:
-                kind = C.ATTACH_PHOTO
-                if attach.startswith("video:"):
-                    kind = C.ATTACH_VIDEO
-                elif attach.startswith(("voice:", "audio:")):
-                    kind = C.ATTACH_VOICE
-                elif attach.startswith("file:"):
-                    kind = C.ATTACH_FILE
+                kind = blocks.attachment_kind(attach, self.audio_actions)
                 extra = tlv(C.TLV_TMM_ATTACH, bytes([kind]) + token)
                 log.info("телефону ← %s: вложение %s, токен %s",
                          self.server.name_of(uin), attach, token[:4].hex())
@@ -1542,9 +1548,9 @@ class Session:
             sender = blocks.user_info(str(uin), signon_time=self.signon_time)
             # Для длинной подписи ссылка находится в первой части; токен
             # нужен там же, чтобы меню сохранило оба способа просмотра.
-            media_link_part = ((attach.startswith("video:") and "[видео](" in part)
-                               or (attach.startswith("audio:") and "[аудио](" in part))
-            tail = extra if index == len(parts) - 1 or media_link_part else b""
+            video_link_part = attach.startswith("video:") and "[видео](" in part
+            with_attachment = index == 0 if music_marker else (index == len(parts) - 1 or video_link_part)
+            tail = extra if with_attachment else b""
 
             if wait_ack:
                 # Ссылку отдаём только с последней частью: клиент показывает
@@ -1916,7 +1922,7 @@ class Session:
                                           # записи под него не поправили — им нельзя.
                                           threads=(self.tmm_version or (0, 0)) >= (0, 74),
                                           quotes=self.quote_enabled(int(target)), albums=self.photo_albums,
-                                          page_more=more if paged else None)
+                                          page_more=more if paged else None, audio_files=self.audio_actions)
             log.info("история для %s отдана: %d байт%s", self.server.name_of(target), len(data),
                      f", сдвиг {offset}" if offset else "")
             await self.send_snac(C.SSBI, C.SSBI_ICQ_REPLY,
@@ -2370,7 +2376,7 @@ class OscarServer:
 
     async def file(self, token: bytes) -> tuple[str, bytes] | None:
         """Документ по токену: имя и содержимое, как есть."""
-        return await self._media(token, "file:", self.fetch_file, "файл")
+        return await self._media(token, ("file:", "audio:"), self.fetch_file, "файл")
 
     async def _media(self, token: bytes, prefix: str | tuple[str, ...], fetch, what: str) -> bytes | None:
         got = self.attachments.get(token)

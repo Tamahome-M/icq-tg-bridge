@@ -620,7 +620,7 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 		return kinds[index] & 7;   // без пометки «моё»
 	}
 
-	private boolean hasAudioLink()
+	private boolean isMusic()
 	{
 		if (list == null) return false;
 		int index = list.getCurrTextIndex();
@@ -644,10 +644,13 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 		list.removeCommandEx(ChatTextList.cmdPlayVideo);
 		list.removeCommandEx(ChatTextList.cmdPlayVoice);
 		list.removeCommandEx(ChatTextList.cmdFullAudio);
+//#sijapp cond.if modules_CAMERA="true"#
+		list.removeCommandEx(ChatTextList.cmdGetFile);
+//#sijapp cond.end#
 		list.removeCommandEx(cmdThread);
 		if (currentThread() != null) list.addCommandEx(cmdThread, VirtualList.MENU_TYPE_RIGHT);
 		if (currentVideoUrl() != null)
-			list.addCommandEx(hasAudioLink() ? ChatTextList.cmdFullAudio : ChatTextList.cmdPlayVideo,
+			list.addCommandEx(isMusic() ? ChatTextList.cmdFullAudio : ChatTextList.cmdPlayVideo,
 					VirtualList.MENU_TYPE_RIGHT);
 		if (currentToken() != null)
 		{
@@ -655,7 +658,7 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 			// У голосового и файла картинки нет — только своё действие.
 			if (kind == 1 || kind == 2) list.addCommandEx(ChatTextList.cmdShowPhoto, VirtualList.MENU_TYPE_RIGHT);
 			if (kind == 2 && currentVideoUrl() == null) list.addCommandEx(ChatTextList.cmdPlayVideo, VirtualList.MENU_TYPE_RIGHT);
-			if (kind == 3) list.addCommandEx(ChatTextList.cmdPlayVoice, VirtualList.MENU_TYPE_RIGHT);
+			if (VideoLink.canPlayAudio(kind, isMusic())) list.addCommandEx(ChatTextList.cmdPlayVoice, VirtualList.MENU_TYPE_RIGHT);
 //#sijapp cond.if modules_CAMERA="true"#
 			if (kind == 4) list.addCommandEx(ChatTextList.cmdGetFile, VirtualList.MENU_TYPE_RIGHT);
 //#sijapp cond.end#
@@ -673,10 +676,10 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 	{
 		String videoUrl = currentVideoUrl();
 		byte[] token = currentToken();
-		if (videoUrl != null && hasAudioLink())
+		if (isMusic())
 		{
-			if (token != null && currentKind() == 3) MediaPlayer.showVoice(uin, token, this);
-			else VideoLink.open(videoUrl);
+			if (token != null && VideoLink.canPlayAudio(currentKind(), true)) MediaPlayer.showVoice(uin, token, this);
+			else if (videoUrl != null) VideoLink.open(videoUrl);
 			return;
 		}
 		if (videoUrl != null || (token != null && currentKind() == 2))
@@ -734,7 +737,7 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 		}
 		if (c == ChatTextList.cmdFullAudio)
 		{
-			if (hasAudioLink()) VideoLink.open(currentVideoUrl());
+			if (isMusic() && currentVideoUrl() != null) VideoLink.open(currentVideoUrl());
 			return;
 		}
 		if (c == cmdMore)

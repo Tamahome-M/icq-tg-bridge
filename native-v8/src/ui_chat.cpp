@@ -854,10 +854,12 @@ QString Window::messageText(const MessageRecord &m) const {
         replaceText(text, "*THUMBS_UP*", "(y)");
         replaceText(text, "*ROFL*", ":D");
     }
-    if (m.kind && !(m.kind == 2 && display.find("[видео]") != std::string::npos))
+    if (m.kind && !(m.kind == 2 && display.find("[видео]") != std::string::npos) &&
+        !(m.music && display.find("[аудио") != std::string::npos))
         text += "\n" + u(m.kind == 1   ? "[фото]"
                          : m.kind == 2 ? "[видео]"
                          : m.kind == 3 ? "[голосовое]"
+                         : m.music     ? "[аудио]"
                                        : "[файл]");
     return text;
 }

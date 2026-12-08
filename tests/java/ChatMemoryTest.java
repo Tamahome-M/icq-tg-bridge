@@ -108,7 +108,7 @@ public final class ChatMemoryTest {
             check(("10000" + i).equals(md.thread), "discussion reference changed during deferred layout");
             check(md.getIncoming() == (i != 1) && md.getTime() == 120000 + i, "primitive message metadata changed");
             if (i == 2 && !baseline) {
-                check("https://host/a/full".equals(md.videoUrl) && Boolean.TRUE.equals(method(MessData.class, "hasAudioLink").invoke(md)),
+                check("https://host/a/full".equals(md.videoUrl) && Boolean.TRUE.equals(method(MessData.class, "isMusic").invoke(md)),
                         "audio page lost in deferred layout");
                 chat.textList.selectTextByIndex(i);
                 String shown = chat.textList.getCurrText(0, false);
@@ -133,6 +133,21 @@ public final class ChatMemoryTest {
             chats.remove("1000001");
         }
         System.out.println("PASS: background photo/video/voice/file metadata, quote references, timestamps and delivery acknowledgements");
+    }
+    static void v8AudioMenu() throws Exception {
+        if (baseline || ChatMemoryTest.class.getResource("/jimm/CameraShot.class") == null) return;
+        ChatTextList chat = chat(); ChatHistory.currentChat = chat;
+        String[] rows = {"[аудио](https://host/a/song)\nТрек", "[аудио]()\nТрек", "Документ [аудио]()", "Голосовое"};
+        Object save = field(ChatTextList.class, "cmdGetFile").get(null);
+        Vector menu = (Vector)field(VirtualList.class, "rightMenuItems").get(chat.textList);
+        for (int i = 0; i < rows.length; i++) {
+            chat.addTextToForm("Автор", rows[i], "", 120000+i, true, false, i,
+                    new byte[]{(byte)i}, i==3 ? 3 : 4, null, null);
+            chat.textList.selectTextByIndex(i);
+            chat.checkTextForPhoto();
+            check(menu.contains(ChatTextList.cmdPlayVoice) == (i != 2) && menu.contains(save) == (i != 3)
+                    && menu.contains(ChatTextList.cmdFullAudio) == (i == 0), "incorrect V8 audio menu on row " + i);
+        }
     }
     static void captionLinks() throws Exception {
         if (baseline) return;
@@ -242,7 +257,7 @@ public final class ChatMemoryTest {
             field(Options.class, "options").set(null, new Hashtable()); method(Options.class, "setDefaults").invoke(null);
             Constructor main = MainThread.class.getDeclaredConstructor(); main.setAccessible(true); main.newInstance();
             Options.setBoolean(Options.OPTION_USE_SMILES, false); Options.setInt(Options.OPTION_CHAT_MESSAGES, 15);
-            boundsAndOrder(); metadataAndDelivery(); captionLinks(); compactRows(); utf8(); allocations();
+            boundsAndOrder(); metadataAndDelivery(); v8AudioMenu(); captionLinks(); compactRows(); utf8(); allocations();
         } finally {
             Font.beforeMeasure = null; Jimm.getTimerRef().cancel();
             Object canvas = field(VirtualList.class, "virtualCanvas").get(null);
