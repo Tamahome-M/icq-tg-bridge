@@ -157,14 +157,15 @@ public class TextList extends VirtualList {
 package jimm;
 import javax.microedition.lcdui.Command;
 public class ChatTextList {
- public static final Command cmdShowPhoto=new Command("Photo",8,1),cmdPlayVideo=new Command("Video",8,2),cmdPlayVoice=new Command("Voice",8,3),cmdGetFile=new Command("File",8,4);
+ public static final Command cmdShowPhoto=new Command("Photo",8,1),cmdPlayVideo=new Command("Video",8,2),cmdPlayVoice=new Command("Voice",8,3),cmdGetFile=new Command("File",8,4),cmdFullAudio=new Command("Full audio",8,4);
  public static int getInOutColor(boolean incoming) {return 0;}
 }
 """,
     "jimm/MediaPlayer.java": """
 package jimm;
 public class MediaPlayer { public static String playedUin; public static byte[] playedToken; public static JimmScreen playedBack;
- public static void show(String uin,byte[] token,JimmScreen back) {playedUin=uin;playedToken=token;playedBack=back;} }
+ public static void show(String uin,byte[] token,JimmScreen back) {playedUin=uin;playedToken=token;playedBack=back;}
+ public static void showVoice(String uin,byte[] token,JimmScreen back) {show(uin,token,back);} }
 """,
 })
 

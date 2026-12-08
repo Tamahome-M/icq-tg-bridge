@@ -340,6 +340,7 @@
 "video_watch"				"Watch"
 "video_browser"				"Watch in browser"
 "play_voice"				"Play voice"
+"full_audio"				"Full recording"
 "voice_start"				"Press fire to record"
 "voice_stop"				"Press fire to stop"
 "voice_no_answer"				"no answer from bridge"

@@ -32,7 +32,7 @@ import zlib
 from typing import Awaitable, Callable
 
 from ..phonebook import phone_number
-from ..history import HistoryItem, MissedMessage, SentMessage
+from ..history import HistoryItem, MissedMessage, SentMessage, audio_filename, is_audio_file
 from ..quotes import QuoteContent, QuoteMedia, filename, check_size, save_bytes
 from ..tg.client import Dialog, RECENTLY_SECONDS
 
@@ -93,6 +93,8 @@ def media_kind(message) -> str:
         return "voice"
     if attachment.kind in ("video", "video_message") or attachment.mime.startswith("video/"):
         return "video"
+    if attachment.kind == "audio" or is_audio_file(attachment.name, attachment.mime):
+        return "audio"
     return "file"
 
 
@@ -106,7 +108,8 @@ def describe_message(message) -> str:
             text = f"{TAGS['sticker']} {text}".strip()
         else:
             kind = media_kind(message)
-            tag = TAGS.get(kind) or (f"[файл {attachment.name}]" if attachment.name else "[файл]")
+            label = "аудио" if kind == "audio" else "файл"
+            tag = TAGS.get(kind) or (f"[{label} {attachment.name}]" if attachment.name else f"[{label}]")
             text = f"{tag} {text}".strip()
     if getattr(message, "thread_started", False) and text:
         count = getattr(message, "thread_count", 0)
@@ -539,8 +542,11 @@ class ExpressSide:
         if not kind:
             return QuoteContent(describe_message(message))
         attach = message.attachment
-        name = filename(attach.name or {"photo": "photo.jpg", "video": "video.mp4",
-                                        "voice": "voice.ogg"}.get(kind, "file.bin"))
+        if kind == "audio":
+            name = audio_filename(attach.name, attach.mime)
+        else:
+            name = filename(attach.name or {"photo": "photo.jpg", "video": "video.mp4",
+                                            "voice": "voice.ogg"}.get(kind, "file.bin"))
         async def save(path, maximum):
             check_size(attach.size, maximum)
             await save_bytes(lambda: self.client.download(message, max_bytes=maximum), path, maximum)
@@ -679,7 +685,7 @@ class ExpressSide:
                 continue
             fetch = None
             if media and not (max_media_bytes and message.attachment.size > max_media_bytes):
-                fetch = (lambda m=message: self.client.download(m))
+                fetch = (lambda m=message: self.client.download(m, max_bytes=max_media_bytes))
             out.append({
                 "when": when.astimezone().strftime("%H:%M"), "who": who, "text": text,
                 "mine": mine, "kind": media, "raw": None, "fetch": fetch, "thumb": None,
@@ -717,35 +723,42 @@ class ExpressSide:
             log.warning("eXpress: сообщение %s в чате %s не нашлось", number, peer_id)
         return message
 
-    async def _media(self, peer_id: int, number: int, kind: str, max_bytes: int = 0):
+    async def _media(self, peer_id: int, number: int, kinds: tuple[str, ...], max_bytes: int = 0):
         message = await self._message(peer_id, number)
-        if message is None or media_kind(message) != kind:
+        if message is None or media_kind(message) not in kinds:
             return None, None
         if max_bytes and message.attachment.size > max_bytes:
             log.info("eXpress: вложение %d КБ больше потолка — пропускаю",
                      message.attachment.size // 1024)
             return None, None
         try:
-            return message, await self.client.download(message)
+            data = await self.client.download(message, max_bytes=max_bytes)
+            if data and max_bytes:
+                check_size(len(data), max_bytes)
+            return message, data
         except Exception as exc:
             log.warning("eXpress: не удалось скачать вложение: %s", exc)
             return None, None
 
     async def photo_bytes(self, peer_id: int, message_id: int) -> bytes | None:
-        return (await self._media(peer_id, message_id, "photo"))[1]
+        return (await self._media(peer_id, message_id, ("photo",)))[1]
 
     async def voice_bytes(self, peer_id: int, message_id: int, max_bytes: int) -> bytes | None:
-        return (await self._media(peer_id, message_id, "voice", max_bytes))[1]
+        return (await self._media(peer_id, message_id, ("voice", "audio"), max_bytes))[1]
 
     async def video_bytes(self, peer_id: int, message_id: int, max_bytes: int) -> bytes | None:
-        return (await self._media(peer_id, message_id, "video", max_bytes))[1]
+        return (await self._media(peer_id, message_id, ("video",), max_bytes))[1]
 
     async def file_bytes(self, peer_id: int, message_id: int,
-                         max_bytes: int) -> tuple[str, bytes] | None:
-        message, data = await self._media(peer_id, message_id, "file", max_bytes)
+                         max_bytes: int, *, audio_only: bool = False) -> tuple[str, bytes] | None:
+        kinds = ("audio",) if audio_only else ("file", "audio")
+        message, data = await self._media(peer_id, message_id, kinds, max_bytes)
         if not data:
             return None
-        return (message.attachment.name or "file.bin"), data
+        attach = message.attachment
+        if media_kind(message) == "audio":
+            return audio_filename(attach.name, attach.mime), data
+        return (attach.name or "file.bin"), data
 
     async def last_photos(self, peer_id: int, count: int,
                           topic_id: int = 0) -> list[tuple[bytes, str]]:

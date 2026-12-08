@@ -54,7 +54,7 @@ class MessData
 	int attachKind;
 	// UIN обсуждения, начатого под этим сообщением (из истории моста), или null
 	String thread;
-	String videoUrl;
+	String videoUrl;  // Browser URL for video or audio. The type is packed into rowData.
 	byte[] messageRef;
 
 	public MessData(boolean incoming, long time, int textOffset,
@@ -80,6 +80,9 @@ class MessData
 	{
 		return (rowData & 0xFFFFFF);
 	}
+
+	void setAudioLink() { rowData |= 0x1000000; }
+	boolean hasAudioLink() { return (rowData & 0x1000000) != 0; }
 	
 	public int getMessId()
 	{
@@ -155,6 +158,7 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 	static final Command cmdCameraShot = new Command(ResourceBundle.getString("camera_shot"), Command.ITEM, 4);
 //#sijapp cond.end#
 	static final Command cmdPlayVoice = new Command(ResourceBundle.getString("play_voice"), Command.ITEM, 3);
+	static final Command cmdFullAudio = new Command(ResourceBundle.getString("full_audio"), Command.ITEM, 4);
 	static final Command cmdRecordVoice = new Command(ResourceBundle.getString("record_voice"), Command.ITEM, 4);
 //#sijapp cond.if modules_CAMERA="true"#
 	static final Command cmdRecordVideo = new Command(ResourceBundle.getString("record_video"), Command.ITEM, 4);
@@ -340,6 +344,11 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 			byte[] token = currentAttach();
 			if (token != null)
 				MediaPlayer.showVoice(contact.getStringValue(ContactItem.CONTACTITEM_UIN), token, this);
+		}
+		else if (c == cmdFullAudio)
+		{
+			MessData md = messAt(textList.getCurrTextIndex());
+			if (md != null && md.hasAudioLink()) VideoLink.open(md.videoUrl);
 		}
 		else if (c == cmdRecordVoice)
 		{
@@ -533,7 +542,13 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 	public void vlItemClicked(VirtualList sender)
 	{
 		MessData md = messAt(textList.getCurrTextIndex());
-		if (md != null && (md.videoUrl != null || md.attachKind == 2))
+		if (md != null && md.hasAudioLink())
+		{
+			if (md.attach != null && md.attachKind == 3)
+				MediaPlayer.showVoice(contact.getStringValue(ContactItem.CONTACTITEM_UIN), md.attach, this);
+			else VideoLink.open(md.videoUrl);
+		}
+		else if (md != null && (md.videoUrl != null || md.attachKind == 2))
 			VideoMenu.show(contact.getStringValue(ContactItem.CONTACTITEM_UIN), md.attach, md.videoUrl, this);
 	}
 	
@@ -570,6 +585,7 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 		textList.removeCommandEx(cmdShowPhoto);
 		textList.removeCommandEx(cmdPlayVideo);
 		textList.removeCommandEx(cmdPlayVoice);
+		textList.removeCommandEx(cmdFullAudio);
 		textList.removeCommandEx(HistoryViewer.cmdThread);
 //#sijapp cond.if modules_CAMERA="true"#
 		textList.removeCommandEx(cmdGetFile);
@@ -581,7 +597,9 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 				textList.addCommandEx(HistoryViewer.cmdThread, VirtualList.MENU_TYPE_RIGHT);
 			if (md.attach != null && (md.attachKind == 1 || md.attachKind == 2))
 				textList.addCommandEx(cmdShowPhoto, VirtualList.MENU_TYPE_RIGHT);
-			if (md.videoUrl != null || (md.attach != null && md.attachKind == 2))
+			if (md.hasAudioLink())
+				textList.addCommandEx(cmdFullAudio, VirtualList.MENU_TYPE_RIGHT);
+			else if (md.videoUrl != null || (md.attach != null && md.attachKind == 2))
 				textList.addCommandEx(cmdPlayVideo, VirtualList.MENU_TYPE_RIGHT);
 			if (md.attach != null && md.attachKind == 3)
 				textList.addCommandEx(cmdPlayVoice, VirtualList.MENU_TYPE_RIGHT);
@@ -784,7 +802,9 @@ class ChatTextList implements VirtualListCommands, CommandListener, JimmScreen
 			md.attach = attach;
 			md.attachKind = attachKind;
 			md.thread = thread;
-			md.videoUrl = VideoLink.url(message);
+			int linkStart = VideoLink.start(message);
+			md.videoUrl = VideoLink.url(message, linkStart);
+			if (VideoLink.isAudio(message, linkStart)) md.setAudioLink();
 			if (md.videoUrl == null && attachKind == 2 && url.length() > 0) md.videoUrl = url;
 			md.messageRef = messageRef;
 			getMessData().addElement(md);

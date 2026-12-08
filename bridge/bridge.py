@@ -20,6 +20,7 @@ from .codex import CODEX_PEER, CodexAssistant
 from .codex_history import CodexHistory
 from . import emoji, history, policy
 from .access import AccessControl
+from .audio import AudioStore
 from . import photos
 from .photos import PhotoStore
 from .phonebook import directory
@@ -104,7 +105,7 @@ class Bridge:
                                  self.send_video_note, self.on_phone_profile,
                                  self.fetch_file, self.send_document,
                                  self.chat_list, self.open_chat, self.group_paths,
-                                 video_link=self.video_link, on_quote=self.on_phone_quote,
+                                 video_link=self.video_link, audio_link=self.audio_link, on_quote=self.on_phone_quote,
                                  quote_supported=self.quote_supported,
                                  quote_reference=self.quote_reference,
                                  on_quiet_chats=self.on_phone_quiet_chats, phonebook=self.phonebook)
@@ -148,6 +149,7 @@ class Bridge:
         self.photo_server: PhotoServer | None = None
         self.render: RenderStore | None = None
         self.videos: VideoStore | None = None
+        self.audio: AudioStore | None = None
         self.assistant: Assistant | None = None
         self.codex: CodexAssistant | None = None
         self.codex_history = None
@@ -188,6 +190,8 @@ class Bridge:
                 lambda: self.storage.next_seq("render"), cfg.render_index,
                 cfg.render_page_max_kb * 1024)
         if cfg.photos_enabled:
+            self.audio = AudioStore(os.path.join(cfg.photos_dir, "audio"), self.fetch_browser_audio,
+                                    cfg.photo_keep_hours, cfg.render_source_max_mb * 1024 * 1024)
             self.videos = VideoStore(os.path.join(cfg.photos_dir, "videos"),
                                      self.fetch_browser_video, cfg.photo_keep_hours,
                                      cfg.render_source_max_mb * 1024 * 1024)
@@ -203,7 +207,7 @@ class Bridge:
                                             downloads_protected=cfg.downloads_protected,
                                             client_dir=os.path.join(
                                                 os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                                "telemotomax", "dist"), videos=self.videos)
+                                                "telemotomax", "dist"), videos=self.videos, audio=self.audio)
 
     # --- контакт-лист ---------------------------------------------------
 
@@ -749,10 +753,11 @@ class Bridge:
                 kbps = max(8, fit)
         return kbps
 
-    def _transcoder(self, seconds: int) -> "Transcoder":
+    def _transcoder(self, seconds: int, *, audio_seconds: int | None = None) -> "Transcoder":
         """Перекодировщик с теми же кодеками, что у страницы !render."""
         return Transcoder(self.cfg.render_ffmpeg, seconds,
-                          self.cfg.render_audio_seconds, self.cfg.render_timeout,
+                          self.cfg.render_audio_seconds if audio_seconds is None else audio_seconds,
+                          self.cfg.render_timeout,
                           self.cfg.render_dir, self.tmm("video_codec"),
                           self._video_kbps(seconds), self.cfg.render_video_fps,
                           self.tmm("voice_kbps"),
@@ -760,15 +765,20 @@ class Bridge:
                           self.tmm("video_rotate"))
 
     async def fetch_voice(self, uin: int, attach: str) -> bytes | None:
-        """Голосовое из сообщения — AMR в 3GP, который телефон умеет играть."""
+        """Голосовое или короткий фрагмент аудиофайла для встроенного плеера."""
         contact = self.storage.contact_by_uin(uin)
         kind, _, ident = attach.partition(":")
-        if contact is None or kind != "voice" or not ident.isdigit():
+        if contact is None or kind not in ("voice", "audio") or not ident.isdigit():
             return None
-        transcoder = self._transcoder(self.tmm("voice_seconds"))
+        seconds = self.tmm("voice_seconds")
+        # V3 принимает в куче до 128 КиБ. Минута AMR-NB помещается даже при 12.2 кбит/с.
+        limit = min(60, seconds) if kind == "audio" else None
+        if limit is not None and limit <= 0:
+            return None
+        transcoder = self._transcoder(seconds, audio_seconds=limit)
+        label = "фрагмент аудио" if kind == "audio" else "голосовое"
         if not transcoder.available:
-            log.warning("голосовое для «%s»: ffmpeg %r не найден",
-                        contact.title, self.cfg.render_ffmpeg)
+            log.warning("%s для «%s»: ffmpeg %r не найден", label, contact.title, self.cfg.render_ffmpeg)
             return None
         raw = await self.side_for(contact.peer_id).voice_bytes(
             contact.peer_id, int(ident), self.cfg.render_source_max_mb * 1024 * 1024)
@@ -777,7 +787,7 @@ class Bridge:
         os.makedirs(self.cfg.render_dir, exist_ok=True)
         data = await transcoder.convert(raw, "voice")
         if data:
-            log.info("голосовое для «%s»: %d КБ", contact.title, len(data) // 1024)
+            log.info("%s для «%s»: %d КБ", label, contact.title, len(data) // 1024)
         return data
 
     async def send_voice_message(self, uin: int, data: bytes, seconds: int) -> bool:
@@ -1000,6 +1010,18 @@ class Bridge:
             return ""
         path = self.videos.register(uin, attach, contact.title, self.browser_video_spec())
         return self.web_url(path) if path else ""
+
+    def audio_link(self, uin: int, attach: str) -> str:
+        path = self.audio.register(uin, attach) if self.audio else ""
+        return self.web_url(path) if path else ""
+
+    async def fetch_browser_audio(self, uin: int, attach: str) -> tuple[str, bytes] | None:
+        contact = self.storage.contact_by_uin(uin)
+        kind, _, ident = attach.partition(":")
+        if contact is None or kind != "audio" or not ident.isdigit():
+            return None
+        return await self.side_for(contact.peer_id).file_bytes(
+            contact.peer_id, int(ident), self.cfg.render_source_max_mb * 1024 * 1024, audio_only=True)
 
     def browser_video_spec(self) -> VideoSpec:
         return VideoSpec(self.cfg.render_ffmpeg, self.cfg.render_video_seconds,
@@ -1256,6 +1278,8 @@ class Bridge:
                     self.render.cleanup()
                 if self.videos is not None:
                     self.videos.cleanup()
+                if self.audio is not None:
+                    self.audio.cleanup()
             except Exception:
                 log.exception("не удалось обновить контакт-лист")
 
@@ -1598,7 +1622,7 @@ class Bridge:
             ident = getattr(sent, "message_id", sent)
             number = message_number(ident) if target_network == "express" else ident
             attach = getattr(sent, "attach", "")
-            if not attach and kind in ("photo", "video", "voice", "file"):
+            if not attach and kind in ("photo", "video", "voice", "audio", "file"):
                 attach = f"{kind}:{number}"
             try:
                 await self.oscar.deliver(target.uin, text, forced=True, message_id=ident, attach=attach, outgoing=True)

@@ -1122,7 +1122,9 @@ public class JimmUI implements CommandListener, VirtualListCommands
 			int messTotalCounter)
 	{
 		int start = VideoLink.start(text);
-		if (start >= 0)
+		if (VideoLink.isAudio(text, start))
+			addMessageFragment(textList, VideoLink.visibleText(text, start), color, messTotalCounter);
+		else if (start >= 0)
 		{
 			addMessageFragment(textList, text.substring(0, start), color, messTotalCounter);
 			textList.addBigText(VideoLink.LABEL, 0x285AA8, Font.STYLE_UNDERLINED, messTotalCounter);

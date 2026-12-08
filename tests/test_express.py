@@ -116,8 +116,11 @@ class FakeExpress:
             self.sent.append((chat_id, os.path.basename(path), source.read(), caption, as_document))
         return self.message(raw_event(200 + len(self.sent), chat_id, ME, caption))
 
-    async def download(self, message):
+    async def download(self, message, *, max_bytes=0):
         return b"x" * message.attachment.size
+
+    async def can_forward(self, message):
+        return True
 
     async def mark_read(self, chat_id):
         self.read.append(chat_id)
@@ -313,6 +316,25 @@ async def run_side() -> None:
     assert [(r["kind"], r["text"], r["mine"]) for r in rows] == [
         ("", "123", True), ("photo", "Фото сервера", False), ("voice", "", False)]
     assert await rows[1]["fetch"]() == b"xxxxx" and rows[2]["seconds"] == 11
+
+    # Аудиодокумент виден в прямой доставке и истории, остаётся доступен и как файл.
+    track = raw_event(1500, PERSONAL, BOSS, kind="file", payload={
+        "file": "/uploads/music", "fileName": "трек", "fileSize": 8, "fileMimeType": "audio/mpeg"})
+    fake.rows[PERSONAL].append(track)
+    note = fake.message(track)
+    await side._on_new_message(note)
+    number = message_number(note.id)
+    assert got[-1][2:4] == ("[аудио трек]", f"audio:{number}")
+    assert any(i.kind == "audio" and i.msg_id == number for i in await side.history(personal, None, None, 50))
+    assert any(i.attach == f"audio:{number}" for i in await side.missed(personal, 0, 30))
+    assert await side.voice_bytes(personal, number, 7) is None
+    assert await side.voice_bytes(personal, number, 8) == b"x" * 8
+    assert await side.file_bytes(personal, number, 8, audio_only=True) == ("трек.mp3", b"x" * 8)
+    assert await side.file_bytes(personal, items[2].msg_id, 8, audio_only=True) is None
+    content = await side.quote_content(personal, note.id)
+    assert [(m.kind, m.name) for m in content.media] == [("audio", "трек.mp3")]
+    fake.rows[PERSONAL].pop()
+    got.clear()
 
     # Отправка: своё сообщение эхом не возвращается; возвращается время
     # сообщения — тем же счётом потом приходит отметка прочтения.

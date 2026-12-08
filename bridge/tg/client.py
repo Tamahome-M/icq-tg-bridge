@@ -14,7 +14,7 @@ from typing import Awaitable, Callable
 
 from telethon import TelegramClient, events, functions, types, utils
 
-from ..history import HistoryItem, MAX_ALBUM_PHOTOS, MissedMessage, SentMessage
+from ..history import HistoryItem, MAX_ALBUM_PHOTOS, MissedMessage, SentMessage, audio_filename, is_audio_file
 from ..phonebook import international_number
 from ..mentions import mentions_all, utf16_text
 from ..quotes import QuoteContent, QuoteMedia, QuoteError, check_size, filename
@@ -730,24 +730,9 @@ class TelegramSide:
         return None
 
     async def voice_bytes(self, peer_id: int, message_id: int, max_bytes: int) -> bytes | None:
-        """Голосовое из сообщения — как есть; перекодирует мост."""
-        try:
-            msgs = await self.client.get_messages(peer_id, ids=[message_id])
-        except Exception:
-            log.warning("сообщение %s в чате %s не нашлось", message_id, peer_id)
-            return None
-        msg = msgs[0] if msgs else None
-        if msg is None or media_kind(msg) != "voice":
-            return None
-        size = getattr(getattr(msg, "file", None), "size", 0) or 0
-        if max_bytes and size > max_bytes:
-            log.info("голосовое %d КБ больше потолка — не качаю", size // 1024)
-            return None
-        try:
-            return await msg.download_media(file=bytes)
-        except Exception:
-            log.warning("голосовое из сообщения %s не скачалось", message_id, exc_info=True)
-            return None
+        """Исходная запись или музыка для перекодирования под телефон."""
+        item = await self._document_bytes(peer_id, message_id, max_bytes, ("voice", "audio"))
+        return item[1] if item else None
 
     async def send_voice(self, peer_id: int, data: bytes, seconds: int = 0,
                          voice: bool = True, topic_id: int = 0) -> int | None:
@@ -805,28 +790,45 @@ class TelegramSide:
         return message_id
 
     async def file_bytes(self, peer_id: int, message_id: int,
-                         max_bytes: int) -> tuple[str, bytes] | None:
+                         max_bytes: int, *, audio_only: bool = False) -> tuple[str, bytes] | None:
         """Документ из сообщения: имя файла и содержимое, как есть."""
+        kinds = ("audio",) if audio_only else ("file", "audio")
+        return await self._document_bytes(peer_id, message_id, max_bytes, kinds)
+
+    async def _document_bytes(self, peer_id: int, message_id: int, max_bytes: int,
+                              kinds: tuple[str, ...]) -> tuple[str, bytes] | None:
         try:
             msgs = await self.client.get_messages(peer_id, ids=[message_id])
         except Exception:
             log.warning("сообщение %s в чате %s не нашлось", message_id, peer_id)
             return None
         msg = msgs[0] if msgs else None
-        if msg is None or media_kind(msg) != "file":
+        kind = media_kind(msg)
+        if kind not in kinds:
             return None
         file = getattr(msg, "file", None)
         size = getattr(file, "size", 0) or 0
         if max_bytes and size > max_bytes:
             log.info("файл %d КБ больше потолка %d КБ — не качаю", size // 1024, max_bytes // 1024)
             return None
-        name = getattr(file, "name", None) or f"file{getattr(file, 'ext', '') or ''}"
+
+        def limit_download(done, total):
+            if max(done, total or 0) > max_bytes:
+                raise ValueError("размер вложения превысил предел загрузки")
+
         try:
-            data = await msg.download_media(file=bytes)
+            data = await msg.download_media(file=bytes, progress_callback=limit_download if max_bytes else None)
         except Exception:
             log.warning("файл из сообщения %s не скачался", message_id, exc_info=True)
             return None
-        return (name, data) if data else None
+        if not data or (max_bytes and len(data) > max_bytes):
+            return None
+        name = getattr(file, "name", None)
+        if kind == "audio":
+            name = audio_filename(name or "", getattr(file, "mime_type", "") or "")
+        elif not name:
+            name = f"file{getattr(file, 'ext', '') or ''}"
+        return name, data
 
     async def send_document(self, peer_id: int, path: str, name: str,
                             topic_id: int = 0) -> int | None:
@@ -1086,9 +1088,10 @@ class TelegramSide:
         if not kind:
             return QuoteContent(describe_message(message))
         file = getattr(message, "file", None)
+        ext = getattr(file, "ext", "") or ""
         name = filename(getattr(file, "name", "") or "",
                         {"photo": "photo.jpg", "video": "video.mp4", "voice": "voice.ogg",
-                         "audio": "audio.mp3"}.get(kind, "file" + (getattr(file, "ext", "") or ".bin")))
+                         "audio": "audio" + (ext or ".mp3")}.get(kind, "file" + (ext or ".bin")))
         size = getattr(file, "size", 0) or 0
 
         async def save(path: str, maximum: int) -> None:
@@ -1229,13 +1232,10 @@ def post_content(post) -> tuple[str, str]:
 
 
 def attachment_of(msg) -> str:
-    """Что мост сможет отдать расширенному клиенту по этому сообщению:
-    снимок или кадр-превью видео, с номером сообщения."""
+    """Вид и номер вложения, доступного по запросу телефона."""
     kind = media_kind(msg)
-    if kind in ("photo", "video", "voice"):
+    if kind in ("photo", "video", "voice", "audio", "file"):
         return f"{kind}:{msg.id}"
-    if kind == "file":
-        return f"file:{msg.id}"
     return ""
 
 
@@ -1255,6 +1255,9 @@ def media_kind(msg) -> str:
     # на телефон как есть.
     document = getattr(msg, "document", None)
     if document is not None and not getattr(msg, "sticker", None):
+        if is_audio_file(getattr(getattr(msg, "file", None), "name", "") or "",
+                         getattr(document, "mime_type", "") or ""):
+            return "audio"
         return "file"
     return ""
 
@@ -1334,6 +1337,7 @@ def _document_tag(document) -> str:
     if not isinstance(document, types.Document):
         return "[файл]"
     name = ""
+    track = ""
     duration = 0
     is_voice = is_round = is_sticker = is_gif = is_video = is_audio = False
     sticker_emoji = ""
@@ -1345,7 +1349,7 @@ def _document_tag(document) -> str:
             is_voice = attr.voice
             is_audio = not attr.voice
             if not attr.voice and (attr.performer or attr.title):
-                name = f"{attr.performer or ''} — {attr.title or ''}".strip(" —")
+                track = f"{attr.performer or ''} — {attr.title or ''}".strip(" —")
         elif isinstance(attr, types.DocumentAttributeVideo):
             duration = attr.duration
             is_round = getattr(attr, "round_message", False)
@@ -1365,9 +1369,11 @@ def _document_tag(document) -> str:
     if is_gif:
         return "[gif]"
     if is_audio:
-        return f"[аудио {name} {_hms(duration)}]".replace("  ", " ")
+        return f"[аудио {track or name} {_hms(duration)}]".replace("  ", " ")
     if is_video:
         return f"[видео {_hms(duration)}]"
+    if is_audio_file(name, document.mime_type or ""):
+        return f"[аудио {name}]" if name else "[аудио]"
     return f"[файл {name or 'без имени'}, {_size(document.size)}]"
 
 

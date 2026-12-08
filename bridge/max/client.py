@@ -25,7 +25,7 @@ from types import SimpleNamespace
 from typing import Awaitable, Callable
 
 from ..phonebook import international_number
-from ..history import HistoryItem, MissedMessage, SentMessage
+from ..history import HistoryItem, MissedMessage, SentMessage, audio_filename, is_audio_file
 from ..mentions import mentions_all
 from ..quotes import QuoteContent, QuoteMedia, QuoteError, filename, check_size, save_bytes
 from ..tg.client import Dialog, RECENTLY_SECONDS
@@ -116,12 +116,24 @@ def _attachment_type(attach) -> str:
     return _enum_value(_attr(attach, "type", _attr(attach, "_type", ""))).upper()
 
 
+def _file_mime(attach) -> str:
+    return _attr(attach, "mime_type", "") or _attr(attach, "mimeType", "") or _attr(attach, "mime", "")
+
+
+def _media_kind(attach) -> str:
+    kind = MEDIA_KINDS.get(_attachment_type(attach), "")
+    if kind == "file" and is_audio_file(_attr(attach, "name", ""), _file_mime(attach)):
+        return "audio"
+    return kind
+
+
 def attachment_tag(attach) -> str:
     """Короткая пометка вложения, понятная старому клиенту."""
     kind = _attachment_type(attach)
     if kind == "FILE":
         name = _attr(attach, "name", "")
-        return f"[файл {name}]" if name else "[файл]"
+        label = "аудио" if _media_kind(attach) == "audio" else "файл"
+        return f"[{label} {name}]" if name else f"[{label}]"
     if kind == "CONTACT":
         name = _attr(attach, "name", "") or " ".join(
             x for x in (_attr(attach, "first_name", ""), _attr(attach, "last_name", "")) if x)
@@ -152,7 +164,7 @@ def _caption(msg, content) -> str:
 
 def _media_attachments(content) -> list:
     return [(kind, attach) for attach in _attr(content, "attaches", [])
-            if (kind := MEDIA_KINDS.get(_attachment_type(attach)))]
+            if (kind := _media_kind(attach))]
 
 
 def message_content(msg) -> tuple[str, str, str]:
@@ -791,13 +803,14 @@ class MaxSide:
         content = forward_content(message)
         media = []
         chat_id = from_peer(peer_id)
-        for attach in _attr(content, "attaches", []) or []:
-            kind = MEDIA_KINDS.get(_attachment_type(attach))
-            if not kind:
-                continue
+        for kind, attach in _media_attachments(content):
             size = int(_attr(attach, "size", 0) or 0)
-            name = filename(_attr(attach, "name", "") or "",
-                            {"photo": "photo.jpg", "video": "video.mp4", "voice": "voice.ogg", "file": "file.bin"}[kind])
+            name = _attr(attach, "name", "")
+            if kind == "audio":
+                name = audio_filename(name, _file_mime(attach))
+            else:
+                name = filename(name, {"photo": "photo.jpg", "video": "video.mp4", "voice": "voice.ogg",
+                                       "file": "file.bin"}[kind])
             async def save(path, maximum, a=attach, k=kind, size=size):
                 check_size(size, maximum)
                 async def fetch():
@@ -805,12 +818,8 @@ class MaxSide:
                         info = await self.client.get_video_by_id(chat_id, int(message.id),
                             int(_attr(a, "video_id", 0) or 0))
                         url = _attr(info, "url", "") or ""
-                    elif k == "file":
-                        url = _attr(a, "url", "") or ""
-                        if not url:
-                            info = await self.client.get_file_by_id(chat_id, message_id,
-                                int(_attr(a, "file_id", 0) or 0))
-                            url = _attr(info, "url", "") or ""
+                    elif k in ("file", "audio"):
+                        return await self._download_file(chat_id, message_id, a, maximum)
                     else:
                         url = _attr(a, "base_url" if k == "photo" else "url", "") or ""
                     return await self._download(url, maximum)
@@ -1046,6 +1055,8 @@ class MaxSide:
                     fetch = lambda m=msg, a=attach: self._download_video(chat_id, m, a, max_media_bytes)
                 elif media == "voice":
                     fetch = lambda a=attach: self._download(_attr(a, "url", ""), max_media_bytes)
+                elif media == "audio":
+                    fetch = lambda m=msg, a=attach: self._download_file(chat_id, int(_attr(m, "id")), a, max_media_bytes)
                 out.append({
                     "when": when.astimezone().strftime("%H:%M"), "who": who, "text": text,
                     "mine": mine, "kind": media, "raw": None, "fetch": fetch, "thumb": thumb,
@@ -1098,21 +1109,20 @@ class MaxSide:
         return None
 
     async def voice_bytes(self, peer_id: int, message_id: int, max_bytes: int) -> bytes | None:
-        """Голосовое из сообщения MAX — по ссылке, которую даёт сервер."""
+        """Исходная запись или музыкальный файл для плеера телефона."""
         chat_id = from_peer(peer_id)
         try:
             msg = await self.client.get_message(chat_id, message_id)
+            for kind, attach in _media_attachments(forward_content(msg)):
+                if kind == "audio":
+                    return await self._download_file(chat_id, message_id, attach, max_bytes)
+                if kind == "voice":
+                    if max_bytes and int(_attr(attach, "size", 0)) > max_bytes:
+                        return None
+                    return await self._download(_attr(attach, "url", ""), max_bytes)
         except Exception as exc:
-            log.warning("MAX: сообщение %s в чате %s не нашлось: %s", message_id, chat_id, exc)
-            return None
-        attach = self._first_media(msg) if msg is not None else None
-        if attach is None or _enum_value(_attr(attach, "type", "")).upper() != "AUDIO":
-            return None
-        data = await self._download(_attr(attach, "url", "") or "")
-        if data and max_bytes and len(data) > max_bytes:
-            log.info("MAX: голосовое %d КБ больше потолка — пропускаю", len(data) // 1024)
-            return None
-        return data
+            log.warning("MAX: не удалось скачать звук из сообщения %s в чате %s: %s", message_id, chat_id, exc)
+        return None
 
     async def send_voice(self, peer_id: int, data: bytes, seconds: int = 0,
                          voice: bool = True, topic_id: int = 0) -> int | None:
@@ -1154,29 +1164,37 @@ class MaxSide:
         return int(_attr(message, "time", 0) or 0) or message_id or None
 
     async def file_bytes(self, peer_id: int, message_id: int,
-                         max_bytes: int) -> tuple[str, bytes] | None:
+                         max_bytes: int, *, audio_only: bool = False) -> tuple[str, bytes] | None:
         """Документ из сообщения MAX: имя и содержимое по ссылке сервера."""
         chat_id = from_peer(peer_id)
         try:
             msg = await self.client.get_message(chat_id, message_id)
-        except Exception as exc:
-            log.warning("MAX: сообщение %s в чате %s не нашлось: %s", message_id, chat_id, exc)
-            return None
-        attach = None
-        for candidate in _attr(forward_content(msg), "attaches", []) or []:
-            if _enum_value(_attr(candidate, "type", "")).upper() == "FILE":
-                attach = candidate
+            for attach in _attr(forward_content(msg), "attaches", []):
+                kind = _media_kind(attach)
+                if kind not in ("file", "audio") or (audio_only and kind != "audio"):
+                    continue
+                data = await self._download_file(chat_id, message_id, attach, max_bytes)
+                if data:
+                    name = _attr(attach, "name", "")
+                    if kind == "audio":
+                        name = audio_filename(name, _file_mime(attach))
+                    return name or "file.bin", data
                 break
-        if attach is None:
+        except Exception as exc:
+            log.warning("MAX: не удалось скачать файл из сообщения %s в чате %s: %s", message_id, chat_id, exc)
+        return None
+
+    async def _download_file(self, chat_id: int, message_id: int, attach, max_bytes: int) -> bytes | None:
+        if max_bytes and int(_attr(attach, "size", 0)) > max_bytes:
             return None
-        size = int(_attr(attach, "size", 0) or 0)
-        if max_bytes and size > max_bytes:
-            log.info("MAX: файл %d КБ больше потолка — пропускаю", size // 1024)
-            return None
-        data = await self._download(_attr(attach, "url", "") or "")
-        if not data or (max_bytes and len(data) > max_bytes):
-            return None
-        return (_attr(attach, "name", "") or "file.bin"), data
+        url = _attr(attach, "url", "")
+        if not url:
+            file_id = _attr(attach, "file_id", _attr(attach, "fileId", 0))
+            if not file_id:
+                return None
+            info = await self.client.get_file_by_id(chat_id, message_id, int(file_id))
+            url = _attr(info, "url", "")
+        return await self._download(url, max_bytes)
 
     async def send_document(self, peer_id: int, path: str, name: str,
                             topic_id: int = 0) -> int | None:

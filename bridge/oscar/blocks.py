@@ -117,7 +117,7 @@ def history_records(rows: list[tuple], max_bytes: int, token_for,
             flag = 0x01
             if attach.startswith("video:"):
                 flag = 0x03
-            elif attach.startswith("voice:"):
+            elif attach.startswith(("voice:", "audio:")):
                 flag = 0x05
             elif attach.startswith("file:"):
                 flag = 0x07               # биты 2 и 4 разом — документ

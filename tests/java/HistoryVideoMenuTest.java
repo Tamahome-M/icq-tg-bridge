@@ -68,6 +68,24 @@ public final class HistoryVideoMenuTest {
         set(viewer,"videoUrls",vector(null));history.clear();
         JimmUI.bodies.removeAllElements();append.invoke(null,new Object[]{history,"[07.10 13:08] Автор: обычное сообщение",new Integer(1),new Integer(0)});
         check(history.headers.contains("[07.10 13:08] Автор:"),"ordinary history headers must keep their formatting");
+        String audioUrl="https://host/a/track?key=abc";
+        Class commands=Class.forName("jimm.ChatTextList");
+        javax.microedition.lcdui.Command full=(javax.microedition.lcdui.Command)commands.getField("cmdFullAudio").get(null);
+        javax.microedition.lcdui.Command voice=(javax.microedition.lcdui.Command)commands.getField("cmdPlayVoice").get(null);
+        set(viewer,"videoUrls",vector(audioUrl));set(viewer,"kinds",new byte[]{19});
+        append.invoke(null,new Object[]{history,"[аудио]("+audioUrl+")\n[07.10 13:08] Автор: [аудио Song]",3,0});
+        check(JimmUI.bodies.contains("[аудио Song]"),"history leaked a URL or duplicated the track label");
+        viewer.vlCursorMoved(history);
+        check(history.commands.contains(full)&&history.commands.contains(voice)&&!history.commands.contains(command.get(null)),
+                "history did not offer audio preview and original separately");
+        Jimm.openedUrl=null;MediaPlayer.playedToken=null;
+        viewer.commandAction(full,null);
+        check(audioUrl.equals(Jimm.openedUrl)&&MediaPlayer.playedToken==null,"full audio started a preview or opened the wrong URL");
+        Jimm.openedUrl=null;viewer.commandAction(voice,null);
+        check(MediaPlayer.playedToken==token&&Jimm.openedUrl==null,"audio preview opened browser or lost token");
+        set(viewer,"tokens",vector(null));viewer.vlCursorMoved(history);viewer.vlItemClicked(history);
+        check(history.commands.contains(full)&&!history.commands.contains(voice)&&audioUrl.equals(Jimm.openedUrl),
+                "standalone full-audio link did not open");
         System.out.println("PASS: server history hides video URLs, shows both choices and waits for explicit selection");
     }
 }

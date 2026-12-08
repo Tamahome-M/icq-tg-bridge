@@ -36,6 +36,15 @@ public final class VideoLinkTest {
         check(VideoLink.start("[видео](" + longUrl.substring(0, 2049) + ")") == -1, "oversized video URL accepted");
         VideoLink.open(VideoLink.url(message));
         check(url.equals(Jimm.openedUrl), "browser received a label or caption instead of the URL");
+        String trackUrl = "http://host:8080/s/token/a/track.mp3";
+        String audio = "[аудио](" + trackUrl + ")";
+        check(trackUrl.equals(VideoLink.url(audio)), "full recording URL lost");
+        check(VideoLink.visibleText(audio).equals("[аудио]"), "standalone audio link lost");
+        check(VideoLink.visibleText(audio + "\n[аудио Song 2:05] Подпись").equals("[аудио Song 2:05] Подпись"),
+                "audio label duplicated or caption lost");
+        check(!VideoLink.hasVisibleURL(audio) && VideoLink.hasVisibleURL(audio + " Отсюда https://caption.test"),
+                "full recording URL and ordinary caption links must have separate actions");
+        check(VideoLink.url("[аудио](not-a-url)") == null, "malformed audio URL accepted");
         System.out.println("PASS: labelled video links preserve captions and open the exact browser URL");
     }
 }

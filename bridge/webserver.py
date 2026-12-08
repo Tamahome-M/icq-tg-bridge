@@ -3,7 +3,7 @@
 
 Своих зависимостей не тянет. Маршруты: /p/<токен>.jpg — снимок, страница
 !render по адресу из настроек (по умолчанию /r/<номер>), /m/<токен>.<тип> —
-вложение страницы, /v/<токен> — видео по клику, /r/ — список страниц,
+вложение страницы, /v/<токен> — видео по клику, /a/<токен> — оригинал аудио, /r/ — список страниц,
 если он включён, /login — вход.
 
 Пароль, если задан, проверяется тремя способами, потому что браузер старого
@@ -27,6 +27,7 @@ import time
 from urllib.parse import parse_qs, quote, unquote
 
 from .access import AccessControl
+from .audio import AudioStore
 from .photos import PhotoStore
 from .render import RenderStore
 from .videos import VideoStore
@@ -112,10 +113,12 @@ class PhotoServer:
                  access: AccessControl | None = None,
                  render: RenderStore | None = None, password: str = "",
                  downloads_dir: str = "", downloads_protected: bool = False,
-                 client_dir: str = "", videos: VideoStore | None = None):
+                 client_dir: str = "", videos: VideoStore | None = None,
+                 audio: AudioStore | None = None):
         self.store = store
         self.render = render
         self.videos = videos
+        self.audio = audio
         self.host = host
         self.port = port
         self.access = access or AccessControl()
@@ -155,6 +158,8 @@ class PhotoServer:
             await listener.wait_closed()
         if self.videos is not None:
             await self.videos.stop()
+        if self.audio is not None:
+            await self.audio.stop()
 
     # --- разбор запроса ---------------------------------------------------
 
@@ -237,8 +242,22 @@ class PhotoServer:
                 await self._challenge(writer, path, head_only)
                 return
 
-        found = (self.videos.resolve(path, start=not head_only, as_path=True)
-                 if self.videos is not None and path.startswith("/v/") else self._find(path, as_path=True))
+        audio_asset = None
+        if self.audio is not None and path.startswith("/a/"):
+            if method in ("GET", "HEAD"):
+                audio_asset = await self.audio.resolve(path)
+            if audio_asset and path != audio_asset.url:
+                location = (f"{SESSION_PREFIX}{url_token}" if url_token else "") + audio_asset.url
+                extra = ["Location: " + location, "Cache-Control: no-store"]
+                if set_cookie:
+                    extra.append(set_cookie)
+                await self._reply(writer, 302, "text/plain", b"", head_only, extra=extra)
+                return
+            found = (audio_asset.content, audio_asset.mime, "аудиофайл") if audio_asset else None
+        elif self.videos is not None and path.startswith("/v/"):
+            found = self.videos.resolve(path, start=not head_only, as_path=True)
+        else:
+            found = self._find(path, as_path=True)
         if found is None:
             log.info("запрос мимо: %s от %s", path[:64], (writer.get_extra_info("peername") or ("?",))[0])
             await self._reply(writer, 404, "text/plain; charset=utf-8", _NOT_FOUND_BODY)
@@ -254,7 +273,8 @@ class PhotoServer:
             content = _LINK_RE.sub(
                 lambda m: m.group(1) + b'="' + prefix + m.group(2) + b'"', content)
         # Страницы не кэшируем: они живут недолго и должны честно исчезать.
-        cache = "no-cache" if what in ("страница", "список", "загрузки") else "max-age=86400"
+        cache = ("private, no-store" if audio_asset else
+                 "no-cache" if what in ("страница", "список", "загрузки") else "max-age=86400")
         extra = [f"Cache-Control: {cache}", "Accept-Ranges: bytes"]
         if set_cookie:
             extra.append(set_cookie)
@@ -272,7 +292,9 @@ class PhotoServer:
         elif headers.get("range"):
             log.debug("диапазон %r не разобран — отдаю целиком", headers.get("range"))
 
-        if what in ("вложение", "файл"):
+        if audio_asset:
+            extra.append("Content-Disposition: " + audio_asset.disposition)
+        elif what in ("вложение", "файл"):
             # Имя с расширением — ещё одна подсказка телефону, что это за файл.
             name = unquote(path.rsplit("/", 1)[-1]).replace('"', "").replace("\r", "").replace("\n", "")
             extra.append(f'Content-Disposition: inline; filename="{name}"')

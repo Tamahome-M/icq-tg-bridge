@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import os
 import sys
+import tempfile
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from telethon import types
 
 from bridge.config import Config
-from bridge.tg.client import TelegramSide, describe_message
+from bridge.tg.client import TelegramSide, attachment_of, describe_message
 
 NOW = dt.datetime.now(dt.timezone.utc)
 
@@ -61,6 +64,54 @@ def check_media():
         got = describe_message(message)
         assert got == expected, f"ожидали {expected!r}, получили {got!r}"
     print(f"  пометки вложений: ок ({len(cases)} случаев)")
+
+
+async def check_audio():
+    name = types.DocumentAttributeFilename(file_name="track.MP3")
+    track = types.DocumentAttributeAudio(duration=70, performer="Artist", title="Song")
+    music = msg("подпись", types.MessageMediaDocument(document=document([track, name], size=3)))
+    assert describe_message(music) == "[аудио Artist — Song 1:10] подпись"
+    for mime, attributes, expected in (
+        ("application/octet-stream", [name], "audio"),
+        ("audio/flac", [], "audio"),
+        ("application/pdf", [], "file"),
+        ("audio/ogg", [types.DocumentAttributeAudio(duration=1, voice=True)], "voice"),
+        ("audio/ogg", [types.DocumentAttributeSticker(alt="", stickerset=types.InputStickerSetEmpty())], ""),
+    ):
+        media = msg(media=types.MessageMediaDocument(document=document(attributes, mime=mime)))
+        assert attachment_of(media) == (expected + ":1" if expected else "")
+
+    async def history(*args, **kwargs):
+        yield music
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Config(tg_api_id=1, tg_api_hash="x", tg_session=os.path.join(tmp, "tg.session"))
+        incoming = AsyncMock()
+        side = TelegramSide(cfg, incoming)
+        side.client.session.close()
+        side.client = FakeEvent(iter_messages=history, get_messages=AsyncMock(return_value=[music]),
+                                get_entity=AsyncMock(return_value=types.User(id=1)))
+        await side._on_new_message(FakeEvent(message=music, is_private=True))
+        assert incoming.await_args.kwargs["attach"] == "audio:1"
+        row, = await side.history(1, 1, None, 1)
+        assert row.kind == "audio" and row.text == describe_message(music)
+        quoted = side._quote_item(music)
+        assert quoted.text == "подпись" and quoted.media[0].kind == "audio"
+        with patch.object(types.Message, "download_media", new_callable=AsyncMock) as download:
+            download.return_value = b"mp3"
+            assert await side.voice_bytes(1, 1, 2) is None
+            download.assert_not_awaited()
+            assert await side.voice_bytes(1, 1, 3) == b"mp3"
+            assert await side.file_bytes(1, 1, 3) == ("track.MP3", b"mp3")
+            assert await side.file_bytes(1, 1, 3, audio_only=True) == ("track.MP3", b"mp3")
+            download.return_value = b"larger"
+            assert await side.voice_bytes(1, 1, 3) is None
+            edited = msg(media=types.MessageMediaDocument(document=document([], mime="application/pdf")))
+            side.client.get_messages.return_value = [edited]
+            download.reset_mock()
+            assert await side.file_bytes(1, 1, 0, audio_only=True) is None
+            download.assert_not_awaited()
+    print("  музыка: ок (живое сообщение, история, цитата, прослушивание и исходный файл)")
 
 
 class Filter:
@@ -226,6 +277,7 @@ def check_events() -> None:
 
 if __name__ == "__main__":
     check_media()
+    asyncio.run(check_audio())
     check_folders()
     check_events()
     print("СТОРОНА TELEGRAM ПРОВЕРЕНА")

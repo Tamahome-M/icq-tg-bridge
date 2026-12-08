@@ -92,7 +92,8 @@ public final class ChatMemoryTest {
         Font.measured = 0;
         for (int i = 0; i < 4; i++) {
             tokens[i] = new byte[]{(byte)i}; refs[i] = new byte[]{(byte)(128 + i)};
-            String body = i == 1 ? "[видео](http://host/v/token) подпись" : "body" + i;
+            String body = i == 1 ? "[видео](http://host/v/token) подпись"
+                : i == 2 && !baseline ? "[аудио](https://host/a/full)\n[аудио Song]" : "body" + i;
             chat.addTextToForm("author", body, "", 120000 + i, i != 1, true, i < 2 ? 9001 : 9001 + i,
                 tokens[i], i + 1, "10000" + i, refs[i]);
         }
@@ -106,7 +107,14 @@ public final class ChatMemoryTest {
             check(md.messageRef == (i == 1 ? outgoingRef : refs[i]), "quote reference changed or was assigned to an incoming message");
             check(("10000" + i).equals(md.thread), "discussion reference changed during deferred layout");
             check(md.getIncoming() == (i != 1) && md.getTime() == 120000 + i, "primitive message metadata changed");
-            check(i == 1 ? "http://host/v/token".equals(md.videoUrl) : md.videoUrl == null, "browser video URL lost in deferred layout");
+            if (i == 2 && !baseline) {
+                check("https://host/a/full".equals(md.videoUrl) && Boolean.TRUE.equals(method(MessData.class, "hasAudioLink").invoke(md)),
+                        "audio page lost in deferred layout");
+                chat.textList.selectTextByIndex(i);
+                String shown = chat.textList.getCurrText(0, false);
+                check(shown.indexOf("[аудио Song]") >= 0 && shown.indexOf("host") < 0 && shown.indexOf("[аудио]") < 0,
+                        "chat leaked audio URL or duplicated the track label");
+            } else check(i == 1 ? "http://host/v/token".equals(md.videoUrl) : md.videoUrl == null, "browser video URL lost in deferred layout");
         }
         if (!baseline) {
             check(hasImage(chat.textList, 1, JimmUI.imgMessDeliv) && !hasImage(chat.textList, 1, JimmUI.eventPlainMessageImg),
