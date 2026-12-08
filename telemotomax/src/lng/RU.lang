@@ -419,6 +419,7 @@
 "video_watch"				"Смотреть"
 "video_browser"				"Смотреть в браузере"
 "play_voice"				"Прослушать"
+"full_audio"				"Полная запись"
 "voice_start"				"Нажмите «выбор» — запись"
 "voice_stop"				"Нажмите «выбор» — стоп"
 "voice_no_answer"				"мост не ответил"

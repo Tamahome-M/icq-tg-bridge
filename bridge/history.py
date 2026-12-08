@@ -13,13 +13,41 @@
 from __future__ import annotations
 
 import datetime as dt
+import mimetypes
 import re
 from dataclasses import dataclass
 from typing import NamedTuple
 
+from .quotes import filename
+
 PREFIX = "!"
 MAX_ALBUM_PHOTOS = 10  # photo tokens in one TeleMotoMax record
 _PHOTO_IDENT = re.compile(r"([0-9]{1,20})(?:/(-?[0-9]{1,20}))?")
+_AUDIO_EXTENSIONS = (".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac",
+                     ".wav", ".amr", ".wma", ".aif", ".aiff", ".mka", ".weba")
+
+
+def is_audio_file(name: str, mime: str = "") -> bool:
+    """Music may arrive as a document with only a filename or generic MIME."""
+    mime = (mime or "").partition(";")[0].strip().lower()
+    if mime.startswith("audio/"):
+        return mime not in ("audio/mpegurl", "audio/x-mpegurl", "audio/x-scpls")
+    if mime == "application/ogg":
+        return True
+    if mime not in ("", "application/octet-stream", "binary/octet-stream"):
+        return False
+    return (name or "").lower().endswith(_AUDIO_EXTENSIONS)
+
+
+def audio_filename(name: str, mime: str = "") -> str:
+    name = filename(name or "", "audio")
+    if name.lower().endswith(_AUDIO_EXTENSIONS):
+        return name
+    mime = (mime or "").partition(";")[0].strip().lower()
+    ext = {"audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a",
+           "application/ogg": ".ogg", "audio/ogg": ".ogg", "audio/x-wav": ".wav"}.get(mime)
+    ext = ext or mimetypes.guess_extension(mime) or ""
+    return name + ext if ext in _AUDIO_EXTENSIONS else name
 
 
 def album_members(attach: str) -> tuple[str, ...]:
@@ -95,7 +123,7 @@ class HistoryItem:
     def attachment(self) -> str:
         if self.attach:
             return self.attach
-        return f"{self.kind}:{self.msg_id}" if self.msg_id and self.kind in ("photo", "video", "voice", "file") else ""
+        return f"{self.kind}:{self.msg_id}" if self.msg_id and self.kind in ("photo", "video", "voice", "audio", "file") else ""
 
 
 class SentMessage(int):

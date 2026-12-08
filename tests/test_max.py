@@ -11,7 +11,7 @@ import time
 from importlib.metadata import version
 from types import SimpleNamespace as NS
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -214,6 +214,45 @@ def run_sticker_without_time() -> None:
     with TestCase().assertRaises(ValidationError):
         Message.model_validate({**msg, "attaches": [{**sticker, "time": "invalid"}]})
     print("  стикер без времени: ок (вход, сообщение, пересылка и событие чата)")
+
+
+async def run_music_file() -> None:
+    from pymax.types.domain import Message
+
+    fake = FakeMax()
+    music = dict(_type="FILE", fileId=75, name="song.MP3", size=5, token="example")
+    inner = dict(id=12, type="USER", time=NOW_MS, text="Трек", attaches=[music])
+    payload = dict(id=56, type="USER", time=NOW_MS, chatId=DIALOG_ID, sender=MOM,
+                   link=dict(type="FORWARD", chatId=GROUP_ID, message=inner))
+    wrapper = Message.model_validate(payload)
+    fake.history[DIALOG_ID] = [wrapper]
+    fake.get_message = AsyncMock(return_value=wrapper)
+    fake.get_file_by_id = AsyncMock(return_value=NS(url="https://example.org/music"))
+    peer = to_peer(DIALOG_ID)
+    with tempfile.TemporaryDirectory() as work:
+        side = MaxSide(make_cfg(work), AsyncMock(), client=fake)
+        side._download = AsyncMock(return_value=b"music")
+        await side._on_new_message(wrapper)
+        assert side.on_message.await_args.kwargs["attach"] == "audio:56"
+        row, = await side.history(peer, 1, None, 1)
+        missed, = await side.missed(peer, 0, 1)
+        assert (row.kind, missed.attach) == ("audio", "audio:56")
+        quote = await side.quote_content(peer, 56)
+        assert [(m.kind, m.name) for m in quote.media] == [("audio", "song.MP3")]
+        assert await side.voice_bytes(peer, 56, 4) is None
+        fake.get_file_by_id.assert_not_awaited()
+        side._download.assert_not_awaited()
+        assert await side.voice_bytes(peer, 56, 10) == b"music"
+        fake.get_file_by_id.assert_awaited_once_with(DIALOG_ID, 56, 75)
+        side._download.assert_awaited_once_with("https://example.org/music", 10)
+        assert await side.file_bytes(peer, 56, 10, audio_only=True) == ("song.MP3", b"music")
+        row, = await side.render_items(peer, 1, None, 1, max_media_bytes=10)
+        assert row["kind"] == "audio" and await row["fetch"]() == b"music"
+        music["name"] = "paper.pdf"
+        fake.get_message.return_value = Message.model_validate(payload)
+        assert await side.voice_bytes(peer, 56, 10) is None
+        assert await side.file_bytes(peer, 56, 10, audio_only=True) is None
+        assert await side.file_bytes(peer, 56, 10) == ("paper.pdf", b"music")
 
 
 async def run_login_diagnostics() -> None:
@@ -523,6 +562,7 @@ async def main() -> None:
     run_pure()
     run_sticker_without_time()
     await run_login_diagnostics()
+    await run_music_file()
     await run_side()
     await run_reconnect()
     await run_bridge()

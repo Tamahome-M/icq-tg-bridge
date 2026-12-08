@@ -280,9 +280,11 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 	}
 
 	// Format only the incoming page; existing TextLines are retained as-is.
-	private static void appendLine(TextList page, String line, int kind, int index)
+	private static int appendLine(TextList page, String line, int kind, int index)
 	{
 		boolean mine = kind >= 8;
+		int linkStart = VideoLink.start(line);
+		if (VideoLink.isAudio(line, linkStart)) line = VideoLink.visibleText(line, linkStart);
 		// Строка от моста — «[дд.мм чч:мм] Кто: текст». Заголовок с
 		// именем и временем красим, как в чате (свои одним цветом,
 		// чужие другим), а сам текст выводим тем же способом, что и
@@ -314,6 +316,7 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 		{
 			JimmUI.addMessageText(page, line, page.getTextColor(), index);
 		}
+		return linkStart;
 	}
 
 	// Called from the comm thread with the history records or null. Parsing
@@ -455,7 +458,7 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 			TextList one = new TextList(null);
 			JimmUI.setColorScheme(one, false, -1, true);
 			one.lock(); one.setLineLimit(MESSAGE_ROWS);
-			appendLine(one, text, kind, 0);
+			int linkStart = appendLine(one, text, kind, 0);
 			if (one.wasTruncated())
 			{
 				one.setLineLimit(0); one.doCRLF(0);
@@ -469,7 +472,8 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 			page.prependFrom(one, 1);
 			newTokens.insertElementAt(token, 0); newRefs.insertElementAt(ref, 0);
 			newThreads.insertElementAt((flag & 0x10) == 0 ? null : String.valueOf(Util.getDWord(data, threadAt)), 0);
-			newUrls.insertElementAt(VideoLink.url(text), 0);
+			newUrls.insertElementAt(VideoLink.url(text, linkStart), 0);
+			if (VideoLink.isAudio(text, linkStart)) kind |= 16;
 			System.arraycopy(newKinds, 0, newKinds, 1, count);
 			System.arraycopy(newBytes, 0, newBytes, 1, count);
 			System.arraycopy(newRows, 0, newRows, 1, count);
@@ -616,6 +620,13 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 		return kinds[index] & 7;   // без пометки «моё»
 	}
 
+	private boolean hasAudioLink()
+	{
+		if (list == null) return false;
+		int index = list.getCurrTextIndex();
+		return index >= 0 && index < videoUrls.size() && (kinds[index] & 16) != 0;
+	}
+
 	private byte[] currentRef()
 	{
 		int index = list.getCurrTextIndex();
@@ -632,9 +643,12 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 		list.removeCommandEx(ChatTextList.cmdShowPhoto);
 		list.removeCommandEx(ChatTextList.cmdPlayVideo);
 		list.removeCommandEx(ChatTextList.cmdPlayVoice);
+		list.removeCommandEx(ChatTextList.cmdFullAudio);
 		list.removeCommandEx(cmdThread);
 		if (currentThread() != null) list.addCommandEx(cmdThread, VirtualList.MENU_TYPE_RIGHT);
-		if (currentVideoUrl() != null) list.addCommandEx(ChatTextList.cmdPlayVideo, VirtualList.MENU_TYPE_RIGHT);
+		if (currentVideoUrl() != null)
+			list.addCommandEx(hasAudioLink() ? ChatTextList.cmdFullAudio : ChatTextList.cmdPlayVideo,
+					VirtualList.MENU_TYPE_RIGHT);
 		if (currentToken() != null)
 		{
 			int kind = currentKind();
@@ -659,6 +673,12 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 	{
 		String videoUrl = currentVideoUrl();
 		byte[] token = currentToken();
+		if (videoUrl != null && hasAudioLink())
+		{
+			if (token != null && currentKind() == 3) MediaPlayer.showVoice(uin, token, this);
+			else VideoLink.open(videoUrl);
+			return;
+		}
 		if (videoUrl != null || (token != null && currentKind() == 2))
 		{
 			VideoMenu.show(uin, token, videoUrl, this);
@@ -710,6 +730,11 @@ public class HistoryViewer implements CommandListener, VirtualListCommands, Jimm
 		{
 			byte[] token = currentToken();
 			if (token != null) MediaPlayer.showVoice(uin, token, this);
+			return;
+		}
+		if (c == ChatTextList.cmdFullAudio)
+		{
+			if (hasAudioLink()) VideoLink.open(currentVideoUrl());
 			return;
 		}
 		if (c == cmdMore)

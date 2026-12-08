@@ -1415,6 +1415,30 @@ class Session:
         return await self.send_snac(C.ICBM, C.TMM_MESSAGE_READ,
                                     cookie + pstr8(str(uin).encode("ascii")))
 
+    def phone_media(self, uin: int, text: str, attach: str) -> tuple[str, str]:
+        if not attach.startswith("audio:"):
+            return self.video_link_text(uin, text, attach), attach
+        owner = self.server.session if self.service_only else self
+        if owner is None or not owner.extended:
+            return text, attach
+        # У V8 есть «Скачать файл». V3/Light умеют принимать звук через BART_VOICE.
+        if (owner.profile_name == "v8" or owner.media.get("bart_parts16")
+                or (owner.device and profiles.matches(profiles.BUILTIN["v8"], owner.device))):
+            return text, "file:" + attach[6:]
+        if not self.server.audio_link:
+            return text, attach
+        try:
+            url = self.server.audio_link(uin, attach)
+        except Exception:
+            log.warning("не удалось сохранить ссылку на %s", attach, exc_info=True)
+            return text, attach
+        if url:
+            if (owner.tmm_version or (0, 0)) >= (1, 37):
+                text = f"[аудио]({url})\n{text}"
+            else:
+                text = f"{text}\nПолная запись: {url}"
+        return text, attach
+
     def video_link_text(self, uin: int, text: str, attach: str) -> str:
         # История может идти по служебному соединению без сведений о телефоне.
         owner = self.server.session if self.service_only else self
@@ -1478,7 +1502,7 @@ class Session:
                                           part, source, silent, outgoing_at):
                     return False
             return True
-        text = self.video_link_text(uin, text, attach)
+        text, attach = self.phone_media(uin, text, attach)
         parts = _split_text(text, self.server.max_message_chars)
         # Это отправка, не доставка: доставку по каналу 2 подтверждает сам
         # телефон (строка «телефон подтвердил» ниже), по каналу 1 подтверждений
@@ -1506,7 +1530,7 @@ class Session:
                 kind = C.ATTACH_PHOTO
                 if attach.startswith("video:"):
                     kind = C.ATTACH_VIDEO
-                elif attach.startswith("voice:"):
+                elif attach.startswith(("voice:", "audio:")):
                     kind = C.ATTACH_VOICE
                 elif attach.startswith("file:"):
                     kind = C.ATTACH_FILE
@@ -1518,8 +1542,9 @@ class Session:
             sender = blocks.user_info(str(uin), signon_time=self.signon_time)
             # Для длинной подписи ссылка находится в первой части; токен
             # нужен там же, чтобы меню сохранило оба способа просмотра.
-            video_link_part = attach.startswith("video:") and "[видео](" in part
-            tail = extra if index == len(parts) - 1 or video_link_part else b""
+            media_link_part = ((attach.startswith("video:") and "[видео](" in part)
+                               or (attach.startswith("audio:") and "[аудио](" in part))
+            tail = extra if index == len(parts) - 1 or media_link_part else b""
 
             if wait_ack:
                 # Ссылку отдаём только с последней частью: клиент показывает
@@ -1883,7 +1908,7 @@ class Session:
                 await self.send_error(C.SSBI, 0x0001, s.request_id, "История недоступна")
                 return
             rows, more = got
-            rows = [(self.video_link_text(int(target), row[0], row[1]), *row[1:]) for row in rows]
+            rows = [(*self.phone_media(int(target), row[0], row[1]), *row[2:]) for row in rows]
             data = blocks.history_records(rows, C.HISTORY_MAX_BYTES,
                                           lambda attach: self.server.register_attachment(
                                               int(target), attach),
@@ -2107,7 +2132,8 @@ class OscarServer:
                  quote_supported: Callable[[int], bool] | None = None,
                  quote_reference: Callable[[int, int | str], int] | None = None,
                  on_quiet_chats: Callable[[], Awaitable[None]] | None = None,
-                 phonebook: Callable[[], Awaitable[tuple[list, bool]]] | None = None):
+                 phonebook: Callable[[], Awaitable[tuple[list, bool]]] | None = None,
+                 audio_link: Callable[[int, str], str] | None = None):
         self.cfg = cfg
         self.storage = storage
         self.on_outgoing = on_outgoing
@@ -2133,6 +2159,7 @@ class OscarServer:
         # снимок достаёт мост, когда клиент за ним пришёл.
         self.fetch_attachment = fetch_attachment
         self.video_link = video_link
+        self.audio_link = audio_link
         self.attachments: dict[bytes, tuple[int, str, float]] = {}
         # История чата для расширенного клиента — текстом, на отдельный экран.
         self.fetch_history = fetch_history
@@ -2286,7 +2313,7 @@ class OscarServer:
         """Токен для вложения: 16 случайных байт, живут ATTACH_TTL."""
         # У голосового картинки нет — ему нужен свой добытчик, а не тот,
         # что делает превью для фото и видео.
-        if attach.startswith("voice:"):
+        if attach.startswith(("voice:", "audio:")):
             if self.fetch_voice is None:
                 return None
         elif attach.startswith("file:"):
@@ -2339,13 +2366,13 @@ class OscarServer:
 
     async def voice(self, token: bytes) -> bytes | None:
         """Голосовое по токену — AMR в 3GP, который телефон умеет играть."""
-        return await self._media(token, "voice:", self.fetch_voice, "голосовое")
+        return await self._media(token, ("voice:", "audio:"), self.fetch_voice, "звук")
 
     async def file(self, token: bytes) -> tuple[str, bytes] | None:
         """Документ по токену: имя и содержимое, как есть."""
         return await self._media(token, "file:", self.fetch_file, "файл")
 
-    async def _media(self, token: bytes, prefix: str, fetch, what: str) -> bytes | None:
+    async def _media(self, token: bytes, prefix: str | tuple[str, ...], fetch, what: str) -> bytes | None:
         got = self.attachments.get(token)
         if got is None or fetch is None:
             return None
