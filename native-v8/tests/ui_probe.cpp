@@ -19,11 +19,14 @@
 #include <stdlib.h>
 #include <time.h>
 #include <errno.h>
+#include <sys/socket.h>
+#include <string.h>
 #include <unistd.h>
 extern "C" void UTIL_SetPowerOnHandleStatus(int);
 extern "C" void UTIL_SetFlipStatus(int);
 extern "C" void UTIL_SetKeypadLockStatus(bool);
 void checkPaint(QWidget &, const char *);
+int paintedSprites(QWidget &, const QPixmap &, int sprite, int minY, int maxY);
 struct NotificationCall {
     QString file;
     int volume, vibration;
@@ -63,7 +66,7 @@ class UiProbe {
         m.nativeId = std::string(8, (char)serial);
         return m;
     }
-    static void rosterIcon(Window &w, int row, const QPixmap &atlas, unsigned sprite) {
+    static void menuIcon(Window &w, int row, const QPixmap &atlas, unsigned sprite) {
         ZListBox *list = w.systemMenu_->list();
         require(w.systemMenuVisible() && list->isVisible() && row < list->count(),
                 "icon row uses the visible native system list");
@@ -84,18 +87,90 @@ class UiProbe {
         while (statusRow < w.view().rows.size() && w.view().rows[statusRow].action != "status")
             ++statusRow;
         require(statusRow < w.view().rows.size(), "main menu exposes Status");
-        rosterIcon(w, statusRow, w.statusIcons_, 12);
+        menuIcon(w, statusRow, w.statusIcons_, 12);
         w.activate(w.view().rows[statusRow]);
         require(w.view().context == "status-menu" && w.view().rows.size() == 13 &&
                     w.view().selected == 12,
                 "Java status chooser selects the current status");
         for (unsigned i = 0; i < w.view().rows.size(); ++i)
-            rosterIcon(w, i, w.statusIcons_, statusIcon(w.view().rows[i].value));
+            menuIcon(w, i, w.statusIcons_, statusIcon(w.view().rows[i].value));
         w.activate(w.view().rows[4]);
         require(w.view().context == "main-menu", "choosing status returns to main menu");
-        rosterIcon(w, statusRow, w.statusIcons_, 5);
+        menuIcon(w, statusRow, w.statusIcons_, 5);
         w.settings_.setInt("status", saved);
         w.home();
+    }
+    static unsigned groupIndex(Window &w, const std::string &name) {
+        for (unsigned i = 0; i < w.view().rows.size(); ++i)
+            if (w.view().rows[i].action == "group-toggle:" + name)
+                return i;
+        require(false, "expected roster group exists");
+        return 0;
+    }
+    static void rosterSprite(Window &w, const QPixmap &atlas, unsigned sprite) {
+        require(!w.systemMenuVisible() && paintedSprites(w, atlas, sprite, 29, 294) > 0,
+                "contact list paints the Java atlas cell in its body");
+    }
+    static void contactSprite(Window &w, uint32_t peer, const QPixmap &atlas, int sprite) {
+        const int line = std::max(17, w.fontMetrics().height());
+        for (unsigned i = 0; i < w.view().rows.size(); ++i) {
+            if (w.view().rows[i].uin != peer)
+                continue;
+            const int y = 29 + (int(i) - w.view().top) * line + (line - 16) / 2;
+            require(paintedSprites(w, atlas, sprite, y, y + 1) == 1,
+                    "correct peer row paints the expected Java sprite");
+            return;
+        }
+        require(false, "expected peer is visible in roster");
+    }
+    static void typingIndicator(Window &w, uint32_t alice, uint32_t bob) {
+        const std::string mode = settingValue(w.settings_, "typing_sound");
+        const unsigned long previousStart = w.startedAt_;
+        const size_t sounds = notifications.size();
+        w.startedAt_ = 0;
+        w.settings_.set("typing_sound", "display");
+        Event typing(Event::Typing);
+        typing.uin = alice;
+        typing.flag = true;
+        require(w.chats_.find(alice) == w.chats_.end(), "typing fixture starts with unopened contact");
+        w.consume(typing);
+        contactSprite(w, alice, w.messageIcons_, 4);
+        require(w.chats_.find(alice) == w.chats_.end() && notifications.size() == sounds,
+                "display-only typing on roster does not open a chat or play a sound");
+        w.openChat(bob, false);
+        w.notice_ = w.ticker_ = QString::null;
+        require(!paintedSprites(w, w.messageIcons_, 4, 0, 29),
+                "typing from Alice does not change Bob's title");
+        w.openChat(alice, false);
+        require(paintedSprites(w, w.messageIcons_, 4, 0, 29) == 1,
+                "active contact's title draws the Java typing sprite");
+        typing.flag = false;
+        w.consume(typing);
+        require(!paintedSprites(w, w.messageIcons_, 4, 0, 29),
+                "typing stop clears the painted title immediately");
+        w.settings_.set("typing_sound", "tone");
+        typing.flag = true;
+        w.consume(typing);
+        w.consume(typing);
+        require(notifications.size() == sounds + 1, "repeated start plays the typing sound once");
+        MessageRecord arrival = message(alice, 482, true);
+        w.incoming(arrival);
+        require(!paintedSprites(w, w.messageIcons_, 4, 0, 29),
+                "receiving the message ends the typing indication");
+        w.home();
+        w.consume(typing);
+        Event offline(Event::Presence);
+        offline.uin = alice;
+        offline.status = 0xffffffffU;
+        w.consume(offline);
+        require(!paintedSprites(w, w.messageIcons_, 4, 29, 294),
+                "offline contact loses typing on roster");
+        w.settings_.set("typing_sound", "");
+        w.consume(typing);
+        require(!paintedSprites(w, w.messageIcons_, 4, 29, 294),
+                "disabled typing mode suppresses the roster icon");
+        w.settings_.set("typing_sound", mode);
+        w.startedAt_ = previousStart;
     }
     static void manualDisconnect(Window &w) {
         const std::string grouped = settingValue(w.settings_, "use_groups");
@@ -121,7 +196,7 @@ class UiProbe {
         w.generation_ = 123;
         w.collapsed_["Telegram"] = false;
         w.home();
-        require(w.view().rows.size() == 3 && w.view().rows[0].text.find("(2/2)") >= 0,
+        require(w.view().rows.size() == 3 && w.view().rows[groupIndex(w, "Telegram")].text.find("(2/2)") >= 0,
                 "disconnect fixture starts with online contacts and a live group counter");
         w.mainMenu();
         require(w.activateJavaMenu(Row(QString::null, "disconnect")),
@@ -132,9 +207,9 @@ class UiProbe {
                 "manual disconnect clears presence before retired worker events can arrive");
         require(w.chats_[first.uin].unread == 2, "disconnect preserves unread messages");
         w.back();
-        require(w.view().kind == View::Roster && w.view().rows[0].text.find("(2/2)") < 0,
+        require(w.view().kind == View::Roster && w.view().rows[groupIndex(w, "Telegram")].text.find("(2/2)") < 0,
                 "Back rebuilds roster counters changed while the main menu was open");
-        rosterIcon(w, 2, w.statusIcons_, 6);
+        rosterSprite(w, w.statusIcons_, 6);
         w.settings_.setInt("hide_offline", 1);
         w.rebuildRoster();
         bool firstVisible = false, secondVisible = false;
@@ -230,18 +305,18 @@ class UiProbe {
         w.view().selected = 1;
         const unsigned long alert = w.lastAlert_;
         w.incoming(message(bob, 304, true));
-        require(w.view().rows[1].uin == bob && w.view().rows[1].value == 1 &&
+        require(w.view().rows[0].uin == bob && w.view().rows[0].value == 1 &&
                     w.view().rows[2].uin == alice && w.lastAlert_ == alert,
                 "silent unread offline chat moves above read online chat in its group");
         require(w.view().selected == 2 && w.view().rows[w.view().selected].uin == alice,
                 "unread reorder preserves the selected contact");
         w.settings_.set("sort_by", "name");
         w.rebuildRoster();
-        require(w.view().rows[1].uin == bob && w.view().rows[2].uin == alice,
+        require(w.view().rows[0].uin == bob && w.view().rows[2].uin == alice,
                 "unread priority precedes alphabetical sorting");
         w.settings_.setInt("hide_offline", 1);
         w.rebuildRoster();
-        require(w.view().rows.size() == 3 && w.view().rows[1].uin == bob,
+        require(w.view().rows.size() == 3 && w.view().rows[0].uin == bob,
                 "hidden offline chat remains visible at top while unread");
         w.settings_.setInt("use_groups", 0);
         w.rebuildRoster();
@@ -251,12 +326,12 @@ class UiProbe {
         w.settings_.setInt("use_groups", 1);
         w.settings_.set("sort_by", "status");
         w.incoming(message(alice, 305, true));
-        require(w.view().rows[1].uin == alice && w.view().rows[2].uin == bob &&
-                    w.view().rows[1].value == 1 && w.view().rows[2].value == 1,
+        require(w.view().rows[0].uin == alice && w.view().rows[1].uin == bob &&
+                    w.view().rows[0].value == 1 && w.view().rows[1].value == 1,
                 "unread chats retain status order among themselves");
         w.openChat(alice, false);
         w.home();
-        require(w.view().rows[1].uin == bob && w.view().rows[2].uin == alice,
+        require(w.view().rows[0].uin == bob && w.view().rows[2].uin == alice,
                 "reading one chat leaves the remaining unread chat first");
         w.openChat(bob, false);
         w.home();
@@ -267,6 +342,28 @@ class UiProbe {
         require(w.view().rows.size() == 3 && w.view().rows[1].uin == alice &&
                     w.view().rows[2].uin == bob,
                 "reading restores the ordinary contact order");
+        const std::string originalGroup = w.contact(bob)->group;
+        w.contact(bob)->group = "Z/Nested";
+        w.collapsed_["Z"] = true;
+        w.collapsed_["Z/Nested"] = true;
+        w.settings_.setInt("hide_offline", 1);
+        w.rebuildRoster();
+        w.view().selected = groupIndex(w, "Telegram");
+        w.incoming(message(bob, 484, true));
+        require(w.view().rows[0].uin == bob && w.view().rows[0].value == 1 &&
+                    w.view().selected == int(groupIndex(w, "Telegram")),
+                "offline unread peer is pinned across collapsed groups without stealing focus");
+        w.incoming(message(alice, 485, true));
+        require(w.view().rows[0].uin == alice && w.view().rows[1].uin == bob,
+                "unread peers from different groups precede all group headings");
+        w.openChat(bob, false);
+        w.home();
+        require(w.view().rows[0].uin == alice && !w.view().rows[1].uin && w.collapsed_["Z"],
+                "reading removes only that chat from the global unread rows");
+        w.openChat(alice, false);
+        w.home();
+        w.contact(bob)->group = originalGroup;
+        w.settings_.setInt("hide_offline", 0);
         w.contact(alice)->name = "A away";
         w.contact(alice)->status = 1;
         w.contact(bob)->name = "Z online";
@@ -294,6 +391,45 @@ class UiProbe {
         w.contact(bob)->status = bobStatus;
         w.home();
         w.openChat(alice, false);
+    }
+#include "all_chats_probe.inc"
+    static void contactScene(Window &w) {
+        w.settings_.set("uin", "123456");
+        w.settings_.setInt("use_groups", 1);
+        w.settings_.setInt("hide_offline", 0);
+        w.settings_.setInt("hide_empty", 0);
+        w.settings_.set("typing_sound", "display");
+        w.settings_.setInt("ticker", 0);
+        w.selectScope();
+        w.contacts_.clear();
+        w.chats_.clear();
+        ContactRecord first;
+        first.name = "Анна";
+        first.group = "Telegram";
+        first.uin = 1000001;
+        first.inRoster = true;
+        first.status = 0;
+        ContactRecord second = first;
+        second.name = "Борис";
+        second.uin = 1000002;
+        w.contacts_.push_back(first);
+        w.contacts_.push_back(second);
+        w.collapsed_["Telegram"] = false;
+        w.home();
+        typingIndicator(w, first.uin, second.uin);
+        rosterSorting(w, first.uin, second.uin);
+        w.home();
+        allChatsProbe(w);
+        w.incoming(message(second.uin, 640, true));
+        Event typing(Event::Typing);
+        typing.uin = first.uin;
+        typing.flag = true;
+        w.consume(typing);
+        w.notice_ = w.ticker_ = QString::null;
+        contactSprite(w, first.uin, w.messageIcons_, 4);
+        contactSprite(w, second.uin, w.messageIcons_, 0);
+        w.view().selected = 0;
+        checkPaint(w, "contacts");
     }
     static void notificationPolicy(Window &w, uint32_t id) {
         MessageRecord m = message(id, 300, false);
@@ -482,6 +618,12 @@ class UiProbe {
         fprintf(stderr, "UI BEGIN\n");
         fflush(stderr);
         w.timer_.stop();
+        const char *requested = getenv("TMM_NATIVE_UI_SCENE");
+        if (requested && std::string(requested) == "contacts-typing") {
+            contactScene(w);
+            fprintf(stderr, "UI PASS %u contact checks\n", checks);
+            return;
+        }
         checkForeground(w.platform_, w);
         checkVideoParent(w);
         std::string initialError;
@@ -514,13 +656,18 @@ class UiProbe {
         w.finishSettings(false);
         w.settings_.set("host", "127.0.0.1");
         w.home();
+        // QEMU may deny creating an IPv4 socket before the connect fixture runs.
+        const int testSocket = socket(AF_INET, SOCK_STREAM, 0);
+        const QString networkError = QString::fromLatin1(strerror(testSocket < 0 ? errno : ECONNREFUSED));
+        if (testSocket >= 0)
+            close(testSocket);
         scheduleNetworkWorker(0);
         w.connectClient();
         runNetworkWorker();
         w.eventsReady();
         require(w.connectionState_ == Event::Disconnected &&
                     w.view().context == "connection-error" &&
-                    w.view().rows[0].text.find("refused") >= 0,
+                    w.view().rows[0].text.find(networkError) >= 0,
                 "actual ARM network failure returns to UI without exiting");
         w.back();
         scheduleNetworkWorker(EAGAIN);
@@ -576,11 +723,10 @@ class UiProbe {
                     w.view().rows[0].action == "group-toggle:Telegram",
                 "initial contact groups start collapsed");
         ZListBox *rosterList = w.systemMenu_->list();
-        require(rosterList->isVisible() && rosterList->count() == 1 &&
-                    rosterList->item(0)->getSubItemText(0, 0) == w.view().rows[0].text,
-                "collapsed roster is rendered by the Motorola menu widget");
+        require(!rosterList->isVisible() && !w.systemMenuVisible(),
+                "Java contact tree owns the visible roster");
         QKeyEvent chooseGroup(QEvent::KeyPress, KEYCODE_CENTER_SELECT, 0, 0);
-        QApplication::sendEvent(rosterList->viewport(), &chooseGroup);
+        QApplication::sendEvent(&w, &chooseGroup);
         require(!w.collapsed_["Telegram"] && w.view().rows.size() == 2,
                 "collapsed group opens on selection");
         Event incremental;
@@ -593,18 +739,17 @@ class UiProbe {
         require(w.contact(a.uin) && w.contact(b.uin), "incremental roster preserves existing");
         require(!w.collapsed_["Telegram"] && w.view().rows.size() == 3,
                 "roster refresh preserves an opened group");
-        rosterIcon(w, 2, w.statusIcons_, 6);
-        ZListItem *firstCell = rosterList->item(1), *secondCell = rosterList->item(2);
+        rosterSprite(w, w.statusIcons_, 6);
+        typingIndicator(w, a.uin, b.uin);
         w.view().selected = 2;
         w.update();
         Event buddyStatus(Event::Presence);
         buddyStatus.uin = b.uin;
         buddyStatus.status = 0;
         w.consume(buddyStatus);
-        require(w.view().rows[1].uin == b.uin && rosterList->currentItem() == 1 &&
-                    rosterList->item(1) == firstCell && rosterList->item(2) == secondCell,
-                "status reorder preserves cursor and reuses native roster cells");
-        rosterIcon(w, 1, w.statusIcons_, 7);
+        require(w.view().rows[1].uin == b.uin && w.view().selected == 1,
+                "status reorder preserves the contact under the cursor");
+        rosterSprite(w, w.statusIcons_, 7);
         const unsigned rosterRevision = w.systemMenu_->revision();
         w.consume(buddyStatus);
         require(w.systemMenu_->revision() == rosterRevision,
@@ -614,8 +759,8 @@ class UiProbe {
         w.view().selected = 0;
         w.update();
         QKeyEvent up(QEvent::KeyPress, KEYCODE_UP, 0, 0);
-        QApplication::sendEvent(rosterList->viewport(), &up);
-        require(w.view().selected == 0 && rosterList->currentItem() == 0,
+        QApplication::sendEvent(&w, &up);
+        require(w.view().selected == 0,
                 "native roster keeps its first-row navigation boundary");
         Event online;
         online.type = Event::State;
@@ -654,9 +799,9 @@ class UiProbe {
         require(w.unread() == 1 && w.lastAlert_ == 0,
                 "silent arrival keeps unread without burst gate");
         require(w.messageIcons_.width() == 96 && w.messageIcons_.height() == 16 &&
-                    w.view().rows[0].value == 1 && w.view().rows[0].text.find("[1]") >= 0,
-                "silent delivery marks its collapsed parent group unread");
-        rosterIcon(w, 0, w.messageIcons_, 0);
+                    w.view().rows[0].uin == a.uin && w.view().rows[0].value == 1,
+                "silent delivery is pinned above its collapsed group");
+        rosterSprite(w, w.messageIcons_, 0);
         w.incoming(message(a.uin, 2, false));
         require(w.unread() == 2 && w.lastAlert_ != 0, "next normal arrival alerts");
         w.incoming(message(a.uin, 2, false));
@@ -681,12 +826,11 @@ class UiProbe {
         require(w.chats_[a.uin].messages.size() == before + 3,
                 "native id fallback preserves distinct text");
         notificationPolicy(w, a.uin);
-        w.activate(w.view().rows[0]);
-        require(w.view().rows.size() == 3 && w.view().rows[1].uin == a.uin &&
-                    w.view().rows[1].value == w.chats_[a.uin].unread,
-                "expanded chat keeps unread count and envelope independently of status");
-        rosterIcon(w, 0, w.messageIcons_, 0);
-        rosterIcon(w, 1, w.messageIcons_, 0);
+        w.activate(w.view().rows[groupIndex(w, "Telegram")]);
+        require(w.view().rows.size() == 3 && w.view().rows[0].uin == a.uin &&
+                    w.view().rows[0].value == w.chats_[a.uin].unread,
+                "expanding a group leaves its pinned chat visible exactly once");
+        rosterSprite(w, w.messageIcons_, 0);
         w.openChat(a.uin);
         require(w.chats_[a.uin].unread == 0 && w.view().kind == View::Chat,
                 "opening chat clears unread");
@@ -919,6 +1063,7 @@ class UiProbe {
                     safe.find(QString::fromUtf8("☺")) < 0 && safe.find(":)") >= 0,
                 "message icons independent of unsupported font glyphs");
         manualDisconnect(w);
+        allChatsProbe(w);
         connectionSplash(w);
         // End on a readable fixture scene for visual inspection; no network request.
         w.contacts_.clear();
@@ -1028,8 +1173,8 @@ class UiProbe {
                 if (w.view().rows[i].action == "group-toggle:Telegram/Каналы") {
                     nested = true;
                     require(
-                        w.systemMenu_->list()->item(i)->getSubItemText(0, 0).left(2) == "| ",
-                        "native roster preserves nested group depth despite whitespace trimming");
+                        !w.systemMenuVisible() && !w.collapsed_["Telegram"],
+                        "Java roster exposes the nested group inside its open parent");
                 }
             require(nested, "native roster keeps the nested Telegram group");
         } else if (selectedScene == "settings") {

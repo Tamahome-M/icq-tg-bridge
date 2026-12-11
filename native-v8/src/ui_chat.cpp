@@ -75,6 +75,7 @@ bool Window::selectScope() {
     contacts_.clear();
     collapsed_.clear();
     chats_.clear();
+    typingPeers_.clear();
     quiet_.clear();
     videoToken_.clear();
     videoUin_ = videoSegment_ = 0;
@@ -139,6 +140,7 @@ void Window::connectClient() {
 }
 void Window::disconnectClient() {
     manualDisconnect_ = true;
+    typingPeers_.clear();
     client_.stop();
     generation_ = 0;
     retireTransfers();
@@ -197,6 +199,7 @@ void Window::consume(const Event &e) {
         }
         note(e.text);
         if (e.state == Event::Disconnected || e.state == Event::Reconnecting) {
+            typingPeers_.clear();
             resetServerHistory();
             retireTransfers();
             if (e.state == Event::Reconnecting) {
@@ -225,6 +228,7 @@ void Window::consume(const Event &e) {
         return;
     }
     if (e.type == Event::Roster) {
+        bool stoppedTyping = false;
         if (e.flag) {
             for (size_t i = 0; i < contacts_.size(); ++i) {
                 contacts_[i].inRoster = false;
@@ -267,6 +271,8 @@ void Window::consume(const Event &e) {
         }
         for (size_t i = 0; i < contacts_.size(); ++i)
             if (contacts_[i].type == 0) {
+                if (contacts_[i].deleted && typingPeers_.erase(contacts_[i].uin))
+                    stoppedTyping = true;
                 for (size_t j = 0; j < contacts_.size(); ++j)
                     if (contacts_[j].type == 1 && contacts_[j].groupId == contacts_[i].groupId) {
                         contacts_[i].group = contacts_[j].name;
@@ -278,9 +284,12 @@ void Window::consume(const Event &e) {
             note(error);
         if (view().kind == View::Roster)
             rebuildRoster();
+        else if (stoppedTyping)
+            update();
         return;
     }
     if (e.type == Event::Presence) {
+        const bool stoppedTyping = !online(e.status) && typingPeers_.erase(e.uin);
         ContactRecord *c = contact(e.uin);
         if (c) {
             c->status = e.status;
@@ -289,6 +298,8 @@ void Window::consume(const Event &e) {
         }
         if (view().kind == View::Roster)
             rebuildRoster();
+        else if (stoppedTyping)
+            update();
         return;
     }
     if (e.type == Event::Message) {
@@ -321,17 +332,21 @@ void Window::consume(const Event &e) {
         return;
     }
     if (e.type == Event::Typing) {
-        const std::string typingMode = settingValue(settings_, "typing_sound");
-        if (typingMode.empty())
+        if (!e.flag) {
+            if (typingPeers_.erase(e.uin))
+                update();
             return;
-        if (chats_.find(e.uin) != chats_.end())
-            chats_[e.uin].typingUntil = e.flag ? now() + 10000 : 0;
-        if (e.flag && std::find(quiet_.begin(), quiet_.end(), e.uin) == quiet_.end() && !silent_ &&
+        }
+        const std::string typingMode = settingValue(settings_, "typing_sound");
+        if (!e.uin || typingMode.empty() || (!contact(e.uin) && chats_.find(e.uin) == chats_.end()))
+            return;
+        // A bridge may send one START for a whole composition, or repeat it.
+        if (!typingPeers_.insert(e.uin).second)
+            return;
+        if (std::find(quiet_.begin(), quiet_.end(), e.uin) == quiet_.end() && !silent_ &&
             now() - startedAt_ > 60000 && typingMode != "display" && !player_.active() &&
             !capture_.busy())
-            platform_.notifyMessage(u(settingValue(settings_, "typing_sound") == "tone"
-                                          ? "tone"
-                                          : "sounds/" + settingValue(settings_, "typing_sound")),
+            platform_.notifyMessage(u(typingMode == "tone" ? "tone" : "sounds/" + typingMode),
                                     settingNumber(settings_, "typing_volume"), 0);
         update();
         return;
@@ -655,6 +670,8 @@ void Window::incoming(const MessageRecord &m) {
         if (duplicate)
             return;
     }
+    if (!m.outgoing)
+        typingPeers_.erase(m.uin);
     chat.messages.push_back(m);
     unsigned cap =
         chat.historyLoaded ? 200 : std::max(1, settingNumber(settings_, "chat_messages"));
@@ -697,6 +714,11 @@ void Window::incoming(const MessageRecord &m) {
         notify(m);
     if (view().kind == View::Roster)
         rebuildRoster();
+    if (!m.outgoing && !visible) {
+        for (size_t i = 0; i < stack_.size(); ++i)
+            if (stack_[i].context == "all-chats")
+                refreshAllChats(stack_[i]);
+    }
     trimChats();
     update();
 }
@@ -731,37 +753,77 @@ void Window::notify(const MessageRecord &m) {
         tickerUntil_ = ms + 5000;
     }
 }
+static void appendContactRows(View &view, std::vector<size_t> &indices,
+                              const std::vector<ContactRecord> &contacts,
+                              const std::map<uint32_t, ChatState> &chats, bool sortByName) {
+    sortRosterContacts(indices, contacts, sortByName);
+    for (size_t i = 0; i < indices.size(); ++i) {
+        const ContactRecord &contact = contacts[indices[i]];
+        QString label;
+        if (contact.privacy) {
+            QString flags;
+            if (contact.privacy & 4) flags += "d,";
+            if (contact.privacy & 2) flags += "i,";
+            if (contact.privacy & 1) flags += "v,";
+            if (!flags.isEmpty())
+                label = "[" + flags.left(flags.length() - 1) + "] ";
+        }
+        label += contact.name.empty() ? QString::number(contact.uin) : u(contact.name);
+        std::map<uint32_t, ChatState>::const_iterator chat = chats.find(contact.uin);
+        unsigned count = chat == chats.end() ? 0 : chat->second.unread;
+        Row row(label, "open", contact.uin, count);
+        row.rosterIndex = indices[i];
+        view.rows.push_back(row);
+    }
+}
 void Window::rebuildRoster() {
     if (stack_.empty() || view().kind != View::Roster)
         return;
     View &v = view();
-    uint32_t old = 0;
+    Row old;
     if (v.selected >= 0 && v.selected < (int)v.rows.size())
-        old = v.rows[v.selected].uin;
+        old = v.rows[v.selected];
     v.rows.clear();
     std::map<std::string, std::vector<size_t> > groups;
     std::map<std::string, unsigned> total, on, unreadCount;
+    std::set<std::string> occupied;
+    std::vector<size_t> unreadPeers;
     bool grouped = settingFlag(settings_, "use_groups");
+    const bool hideOffline = settingFlag(settings_, "hide_offline");
+    const bool hideEmpty = settingFlag(settings_, "hide_empty");
+    const bool showDeleted = settingFlag(settings_, "show_deleted");
     const bool sortByName = settingValue(settings_, "sort_by") == "name";
     for (size_t i = 0; i < contacts_.size(); ++i) {
         const ContactRecord &c = contacts_[i];
         if (c.type == 1 && grouped && !c.deleted) {
-            groups[c.name];
+            std::string path = c.name;
+            while (groups.insert(std::make_pair(path, std::vector<size_t>())).second) {
+                const size_t slash = path.rfind('/');
+                if (slash == std::string::npos)
+                    break;
+                path.erase(slash);
+            }
             continue;
         }
         if (c.type != 0 || !c.uin)
             continue;
         std::map<uint32_t, ChatState>::const_iterator chat = chats_.find(c.uin);
         bool unread = chat != chats_.end() && chat->second.unread;
-        if (c.deleted && !settingFlag(settings_, "show_deleted") && !unread)
+        if (c.deleted && !showDeleted && !unread)
             continue;
+        const bool visible = !hideOffline || online(c.status);
+        const bool returningToReadPeer = old.uin == c.uin && old.value && !unread && visible;
         std::string group = grouped ? c.group : "";
         std::string parent = group;
         for (;;) {
             groups[parent];
+            if (returningToReadPeer && !parent.empty())
+                collapsed_[parent] = false;
             ++total[parent];
             if (unread)
                 unreadCount[parent] += chat->second.unread;
+            else if (visible)
+                occupied.insert(parent);
             if (online(c.status))
                 ++on[parent];
             size_t slash = parent.find_last_of('/');
@@ -769,9 +831,12 @@ void Window::rebuildRoster() {
                 break;
             parent = parent.substr(0, slash);
         }
-        if (!settingFlag(settings_, "hide_offline") || online(c.status) || unread)
+        if (unread)
+            unreadPeers.push_back(i);
+        else if (visible)
             groups[group].push_back(i);
     }
+    appendContactRows(v, unreadPeers, contacts_, chats_, sortByName);
     // New groups, including implicit parents such as Telegram, start closed.
     // Presence/roster refreshes preserve what the user opened in this session.
     for (std::map<std::string, std::vector<size_t> >::const_iterator g = groups.begin();
@@ -782,53 +847,35 @@ void Window::rebuildRoster() {
          g != groups.end(); ++g) {
         std::string parent = g->first;
         bool hidden = false;
-        unsigned depth = 0;
         while (parent.find('/') != std::string::npos) {
             parent = parent.substr(0, parent.find_last_of('/'));
-            ++depth;
             if (collapsed_[parent])
                 hidden = true;
         }
         if (hidden)
             continue;
-        if (settingFlag(settings_, "hide_empty") && total[g->first] == 0)
+        if (hideEmpty && !occupied.count(g->first))
             continue;
         if (!g->first.empty()) {
             std::string shortName = g->first.substr(g->first.find_last_of('/') == std::string::npos
                                                         ? 0
                                                         : g->first.find_last_of('/') + 1);
-            QString indent;
-            indent.fill(' ', depth * 2);
-            QString label = indent + u(collapsed_[g->first] ? "+ " : "- ") + u(shortName);
-            if (on[g->first] && !settingFlag(settings_, "hide_offline"))
+            QString label = u(shortName);
+            if (on[g->first] && !hideOffline)
                 label += " (" + QString::number(on[g->first]) + "/" +
                          QString::number(total[g->first]) + ")";
-            if (unreadCount[g->first])
-                label += " [" + QString::number(unreadCount[g->first]) + "]";
             v.rows.push_back(Row(label, "group-toggle:" + g->first, 0, unreadCount[g->first]));
             if (collapsed_[g->first])
                 continue;
         }
-        std::vector<size_t> &items = g->second;
-        sortRosterContacts(items, contacts_, sortByName);
-        // Unread chats lead each group; both passes retain the selected
-        // status/name order without allocating a second contact list.
-        for (unsigned pass = 0; pass < 2; ++pass) {
-            for (size_t k = 0; k < items.size(); ++k) {
-                const ContactRecord &c = contacts_[items[k]];
-                std::map<uint32_t, ChatState>::const_iterator chat = chats_.find(c.uin);
-                unsigned count = chat == chats_.end() ? 0 : chat->second.unread;
-                if ((count != 0) != (pass == 0))
-                    continue;
-                QString label = u(c.name);
-                if (count)
-                    label += " [" + QString::number(count) + "]";
-                v.rows.push_back(Row(label, "open", c.uin, count));
-                if (c.uin == old)
-                    v.selected = v.rows.size() - 1;
-            }
-        }
+        appendContactRows(v, g->second, contacts_, chats_, sortByName);
     }
+    // Both contacts and group headings can move when a message arrives.
+    for (size_t i = 0; i < v.rows.size(); ++i)
+        if (v.rows[i].uin == old.uin && v.rows[i].action == old.action) {
+            v.selected = i;
+            break;
+        }
     v.selected = std::max(0, std::min(v.selected, (int)v.rows.size() - 1));
     update();
 }
@@ -919,7 +966,7 @@ void Window::rebuildChat(View &v, bool followNew) {
     ChatState &chat = chats_[v.uin];
     int old = v.rows.size();
     v.rows.clear();
-    v.title = name(v.uin) + (chat.typingUntil ? u(" — печатает") : QString::null);
+    v.title = name(v.uin);
     for (size_t i = 0; i < chat.messages.size(); ++i)
         v.rows.push_back(Row(messageText(chat.messages[i]), "message-menu", v.uin, i));
     if (followNew && v.selected >= old - 1)
@@ -1046,6 +1093,7 @@ void Window::search(bool all, bool more) {
         }
         View v(View::Menu, u("Все чаты"));
         v.context = "all-chats";
+        refreshAllChats(v);
         push(v);
     }
     Command c(all ? Command::AllChats : Command::Search);
@@ -1059,12 +1107,92 @@ void Window::search(bool all, bool more) {
     }
     update();
 }
+struct ChatHasUnread {
+    const std::map<uint32_t, ChatState> &chats;
+    explicit ChatHasUnread(const std::map<uint32_t, ChatState> &states) : chats(states) {}
+    bool operator()(const Row &row) const {
+        std::map<uint32_t, ChatState>::const_iterator it = chats.find(row.uin);
+        return it != chats.end() && it->second.unread;
+    }
+};
+void Window::refreshAllChats(View &v, const Event *page) {
+    const Row selected = v.selected >= 0 && v.selected < int(v.rows.size())
+                             ? v.rows[v.selected] : Row();
+    const int selectedLine = v.selected - v.top;
+    if (!v.rows.empty() && v.rows.back().action == "chats-more")
+        v.rows.pop_back();
+    std::map<uint32_t, size_t> index;
+    for (size_t i = 0; i < v.rows.size(); ++i)
+        index[v.rows[i].uin] = i;
+    uint32_t firstNew = 0;
+    if (page) {
+        for (size_t i = 0; i < page->contacts.size(); ++i) {
+            const ContactRecord &c = page->contacts[i];
+            if (!c.uin)
+                continue;
+            const Row row(u(c.name) + " (" + QString::number(c.uin) + ")", "open", c.uin);
+            std::map<uint32_t, size_t>::iterator found = index.find(c.uin);
+            if (found == index.end()) {
+                index[c.uin] = v.rows.size();
+                v.rows.push_back(row);
+                if (!firstNew)
+                    firstNew = c.uin;
+            } else
+                v.rows[found->second] = row;
+            if (!contact(c.uin))
+                contacts_.push_back(c);
+        }
+        // The server counts its own alphabetical catalogue; pinned rows are local.
+        v.offset = page->offset;
+        v.more = page->more;
+    }
+    for (std::map<uint32_t, ChatState>::const_iterator it = chats_.begin(); it != chats_.end();
+         ++it) {
+        if (!it->second.unread || index.count(it->first))
+            continue;
+        v.rows.push_back(Row(name(it->first) + " (" + QString::number(it->first) + ")", "open",
+                             it->first));
+    }
+    std::vector<Row>::iterator read =
+        std::stable_partition(v.rows.begin(), v.rows.end(), ChatHasUnread(chats_));
+    int excess = int(v.rows.end() - read) - 200;
+    if (excess > 0) {
+        std::vector<Row>::iterator keep = read;
+        for (std::vector<Row>::iterator it = read; it != v.rows.end(); ++it) {
+            if (excess && it->uin != selected.uin && it->uin != firstNew) {
+                --excess;
+                continue;
+            }
+            if (keep != it)
+                *keep = *it;
+            ++keep;
+        }
+        v.rows.erase(keep, v.rows.end());
+    }
+    if (v.more)
+        v.rows.push_back(Row(u("Ещё чаты"), "chats-more"));
+    uint32_t focus = selected.uin;
+    if (selected.action == "chats-more") {
+        focus = firstNew;
+        v.selected = std::max(0, int(v.rows.size()) - 1);
+    }
+    for (size_t i = 0; focus && i < v.rows.size(); ++i)
+        if (v.rows[i].uin == focus) {
+            v.selected = i;
+            break;
+        }
+    v.top = std::max(0, v.selected - selectedLine);
+}
 void Window::showResults(const Event &e) {
     for (size_t i = 0; i < stack_.size(); ++i) {
         View &v = stack_[i];
         if (v.request != e.requestId)
             continue;
         v.request = 0;
+        if (v.context == "all-chats") {
+            refreshAllChats(v, &e);
+            continue;
+        }
         if (!v.rows.empty() && v.rows.back().action == "chats-more")
             v.rows.pop_back();
         for (size_t j = 0; j < e.contacts.size(); ++j) {

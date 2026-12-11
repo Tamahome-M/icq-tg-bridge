@@ -1,4 +1,5 @@
 """Native packages/release integrity, without SDK, network or user data."""
+import binascii
 import hashlib
 import importlib.util
 import io
@@ -35,7 +36,8 @@ class NativeReleaseTests(unittest.TestCase):
         for source in (*package.ASSETS.values(), ROOT / "telemotomax/COPYING", ROOT / "telemotomax/util/icon/make_icon.py"):
             target = self.root / source.relative_to(ROOT); target.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(source, target)
         self.dist = self.root / "native-v8/dist"; self.dist.mkdir()
-        for name in release.FILES: (self.dist/name).write_bytes(("package:" + name).encode())
+        self.assets = release.release_files(self.root)
+        for name in self.assets: (self.dist/name).write_bytes(("package:" + name).encode())
         self.manifest = release.make_manifest(self.root, self.dist)
 
     def test_source_hash_ignores_build_and_python_cache(self):
@@ -104,12 +106,42 @@ class NativeReleaseTests(unittest.TestCase):
         for changed in cases:
             with self.subTest(manifest=changed), self.assertRaises(ValueError): release.validate_manifest(self.root, changed)
 
+    def test_legacy_release_has_two_files_and_new_releases_require_matching_installer(self):
+        for number in ("0.1.23", "0.1.24", "0.1.25", "0.1.99", "0.2.0"):
+            with self.subTest(number=number):
+                (self.root / "native-v8/VERSION").write_text(number)
+                expected = set(release.FILES)
+                if number not in ("0.1.23", "0.1.24"):
+                    name = f"TeleMotoMax-{number}.lin"
+                    (self.dist / name).write_bytes(b"test installer")
+                    expected.add(name)
+                manifest = release.make_manifest(self.root, self.dist)
+                self.assertEqual(set(manifest["files"]), expected)
+                release.validate_manifest(self.root, manifest)
+                if number == "0.1.24":
+                    dest = Path(self.tmp.name) / "legacy-download"
+                    def read(url, limit=0):
+                        filename = url.rsplit("/", 1)[-1]
+                        if filename == release.MANIFEST:
+                            return json.dumps(manifest).encode()
+                        self.assertIn(filename, expected)
+                        return (self.dist / filename).read_bytes()
+                    with patch.object(release.common, "read_url", read):
+                        release.download(self.root, "owner/repo", dest)
+                    self.assertEqual({p.name for p in dest.iterdir()}, expected)
+                if len(expected) == 3:
+                    del manifest["files"][name]
+                else:
+                    manifest["files"]["TeleMotoMax-0.1.25.lin"] = manifest["files"][release.FILES[0]]
+                with self.assertRaises(ValueError):
+                    release.validate_manifest(self.root, manifest)
+
     def test_download_verifies_every_file_before_replacing(self):
         dest = Path(self.tmp.name)/"installed"; dest.mkdir(); (dest/"previous").write_bytes(b"keep")
         def read(url, limit=0):
             name = url.rsplit("/", 1)[-1]
             if name == release.MANIFEST: return json.dumps(self.manifest).encode()
-            return b"damaged" if name == release.FILES[1] else (self.dist/name).read_bytes()
+            return b"damaged" if name.endswith(".lin") else (self.dist/name).read_bytes()
         with patch.object(release.common, "read_url", read), self.assertRaises(ValueError):
             release.download(self.root, "owner/repo", dest)
         self.assertEqual((dest/"previous").read_bytes(), b"keep")
@@ -120,7 +152,7 @@ class NativeReleaseTests(unittest.TestCase):
             name = url.rsplit("/", 1)[-1]
             return json.dumps(self.manifest).encode() if name == release.MANIFEST else (self.dist/name).read_bytes()
         with patch.object(release.common, "read_url", read): release.download(self.root, "owner/repo", dest)
-        self.assertEqual({p.name for p in dest.iterdir()}, set(release.FILES))
+        self.assertEqual({p.name for p in dest.iterdir()}, set(self.assets))
         link = Path(self.tmp.name)/"linked"; link.symlink_to(dest, target_is_directory=True)
         with patch.object(release.common, "read_url", read), self.assertRaises(ValueError): release.download(self.root, "owner/repo", link)
 
@@ -128,9 +160,24 @@ class NativeReleaseTests(unittest.TestCase):
         binary = Path(self.tmp.name)/"arm"
         header = bytearray(52); header[:6] = b"\x7fELF\x01\x01"; header[18:20] = b"\x28\x00"; binary.write_bytes(header)
         first, second = Path(self.tmp.name)/"first", Path(self.tmp.name)/"second"
-        package.build(binary, first); package.build(binary, second)
-        for name in release.FILES:
+        package.build(binary, first, binary); package.build(binary, second, binary)
+        self.assertEqual({p.name for p in first.iterdir()}, set(self.assets))
+        for name in self.assets:
             self.assertEqual((first/name).read_bytes(), (second/name).read_bytes())
+            if name.endswith(".lin"):
+                script = (first/name).read_bytes()
+                self.assertTrue(script.startswith(b"#!/bin/sh\n"))
+                self.assertNotIn(b"\r", script)
+                header = b"begin 644 TeleMotoMax-Native-V8.pep\n"
+                payload = script.split(header, 1)[1].split(b"\n`\nend\n", 1)[0]
+                blob = b"".join(binascii.a2b_uu(line) for line in payload.splitlines())
+                with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as phone:
+                    self.assertEqual(phone.extractfile("app/telemotomax-native").read(), binary.read_bytes())
+                    self.assertNotIn("app/data", phone.getnames())
+                    self.assertNotIn("app/collect-log-xp.cmd", phone.getnames())
+                helper = script.split(b"begin 644 tmm-helper\n", 1)[1].split(b"\n`\nend\n", 1)[0]
+                self.assertEqual(b"".join(binascii.a2b_uu(line) for line in helper.splitlines()), binary.read_bytes())
+                continue
             with tarfile.open(first/name) as archive:
                 for item in archive:
                     self.assertFalse(item.name.startswith("/")); self.assertNotIn("..", Path(item.name).parts)
@@ -218,6 +265,7 @@ class NativeReleaseTests(unittest.TestCase):
                 payload = json.loads(kwargs["data"])
                 self.assertEqual(payload["tag_name"], "telemotomax-native-v" + release.version(self.root))
                 self.assertEqual(payload["target_commitish"], "commit")
+                self.assertIn(f"TeleMotoMax-{release.version(self.root)}.lin", payload["body"])
                 self.assertTrue(payload["draft"])
                 return {"id": 99, "assets": [], "upload_url": "https://uploads.github.com/assets{?name}"}
             return {"html_url": "https://github.com/owner/repo/releases/native"}
@@ -225,7 +273,11 @@ class NativeReleaseTests(unittest.TestCase):
             release.publish(self.root, "owner/repo", self.dist, "commit")
         patches = [json.loads(kw["data"]) for _, _, kw in calls if kw.get("method") == "PATCH"]
         self.assertEqual(patches, [{"draft": False, "make_latest": "false"}])
-        self.assertEqual(sum(path.startswith("https://uploads.") for _, path, _ in calls), 3)
+        uploaded = {release.urllib.parse.parse_qs(release.urllib.parse.urlsplit(path).query)["name"][0]:
+                    kw["data"] for _, path, kw in calls if path.startswith("https://uploads.")}
+        self.assertEqual(set(uploaded), set(self.assets) | {release.MANIFEST})
+        for name in self.assets:
+            self.assertEqual(uploaded[name], (self.dist / name).read_bytes())
         verify.assert_called_once()
 
     def test_published_release_only_verifies_without_mutating_assets(self):

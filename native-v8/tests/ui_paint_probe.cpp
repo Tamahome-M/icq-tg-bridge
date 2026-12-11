@@ -7,6 +7,8 @@
 // Observe the real ARM Qt painter. No alternate renderer or artificial delay.
 static const QPaintDevice *screen;
 static unsigned fills, copies;
+static const QPixmap *trackedAtlas;
+static int trackedSprite, trackedMinY, trackedMaxY, foundSprite;
 extern "C" void realFill(QPainter *, int, int, int, int,
                          const QBrush &) asm("__real__ZN8QPainter8fillRectEiiiiRK6QBrush");
 extern "C" void wrapFill(QPainter *, int, int, int, int,
@@ -24,7 +26,21 @@ extern "C" void wrapCopy(QPainter *p, int x, int y, const QPixmap &image, int sx
                          int h) {
     if (p->device() == screen)
         ++copies;
+    if (trackedAtlas && image.serialNumber() == trackedAtlas->serialNumber() &&
+        sx == 16 * trackedSprite && sy == 0 && w == 16 && h == 16 &&
+        y >= trackedMinY && y < trackedMaxY && x >= 0 && x + 16 <= 240)
+        ++foundSprite;
     realCopy(p, x, y, image, sx, sy, w, h);
+}
+int paintedSprites(QWidget &window, const QPixmap &atlas, int sprite, int minY, int maxY) {
+    trackedAtlas = &atlas;
+    trackedSprite = sprite;
+    trackedMinY = minY;
+    trackedMaxY = maxY;
+    foundSprite = 0;
+    window.repaint(false);
+    trackedAtlas = 0;
+    return foundSprite;
 }
 void checkPaint(QWidget &window, const char *scene) {
     screen = static_cast<QPaintDevice *>(&window);

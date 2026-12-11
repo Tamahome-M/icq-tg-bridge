@@ -80,8 +80,12 @@ $(BUILD)/test_%.o: tests/%.cpp $(QT_COMPAT) | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/ui-probe: $(UI_TEST_OBJECTS) $(filter-out $(BUILD)/main.o,$(OBJECTS)) $(MOC_OBJECTS) $(BUILD)/sdk-link/.ready Makefile
 	$(CXX) $(LDFLAGS) $(UI_TEST_OBJECTS) $(filter-out $(BUILD)/main.o,$(OBJECTS)) $(MOC_OBJECTS) -Wl,--wrap=_ZN3tmm8Platform13notifyMessageERK7QStringii,--wrap=_ZN8QPainter8fillRectEiiiiRK6QBrush,--wrap=_ZN8QPainter10drawPixmapEiiRK7QPixmapiiii,--wrap=pthread_create,--wrap=pthread_join,--wrap=connect,--wrap=dlsym -lezxsound -lqte-mt -lezxappbase -lezxpm -lm -ldl -lpthread -lrt -lresolv -o $@
-package: all
-	python3 tools/package.py --binary $(BUILD)/telemotomax-native --output dist
+# Strip the old compiler's random local symbol names so the installer
+# reproduces across clean checkouts.
+$(BUILD)/tmm-helper: tools/bluetooth/helper.cpp $(BUILD)/sdk-link/.ready | $(BUILD)
+	$(CXX) -std=c++98 -O2 -fno-expensive-optimizations -Wall -Wextra -Werror -fno-exceptions -fno-rtti $(LDFLAGS) -Wl,-s $< -o $@
+package: all $(BUILD)/tmm-helper
+	python3 tools/package.py --binary $(BUILD)/telemotomax-native --helper $(BUILD)/tmm-helper --output dist
 clean:
 	rm -rf $(BUILD)
 -include $(OBJECTS:.o=.d) $(MOC_OBJECTS:.o=.d) $(UI_TEST_OBJECTS:.o=.d)
