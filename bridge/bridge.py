@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 import logging
 import os
@@ -154,6 +154,7 @@ class Bridge:
         self.codex: CodexAssistant | None = None
         self.codex_history = None
         if cfg.codex_enabled:
+            self._codex_turn = asyncio.Lock()
             self.codex_history = CodexHistory(self.storage, cfg.history_limit)
             known = self.storage.contact_by_peer(CODEX_PEER)
             if known:
@@ -855,8 +856,15 @@ class Bridge:
         if contact is None or kind not in ("file", "audio") or not ident.isdigit():
             return None
         limit = int(self.tmm("file_max_mb")) * 1024 * 1024
-        got = await self.side_for(contact.peer_id).file_bytes(
-            contact.peer_id, int(ident), limit, audio_only=kind == "audio")
+        if contact.peer_id == CODEX_PEER:
+            if kind != "file" or self.codex_history is None:
+                return None
+            got = self.codex_history.file(int(ident), limit)
+        elif contact.peer_id == ASSISTANT_PEER:
+            return None
+        else:
+            got = await self.side_for(contact.peer_id).file_bytes(
+                contact.peer_id, int(ident), limit, audio_only=kind == "audio")
         if not got:
             return None
         name, data = got
@@ -1759,8 +1767,8 @@ class Bridge:
     async def ask_assistant(self, contact: Contact, text: str, *, quote_images: list[str] | None = None) -> None:
         """Вопрос одному из ботов: пока он думает, на телефоне «печатает»."""
         bot = self.bot_for(contact.peer_id)
-        name = "Codex" if contact.peer_id == CODEX_PEER else "Claude"
         if bot is None:
+            name = "Codex" if contact.peer_id == CODEX_PEER else "Claude"
             await self.reply(contact, f"Контакт {name} выключен в настройках моста")
             return
         stripped = text.strip()
@@ -1770,20 +1778,37 @@ class Bridge:
             return
         if stripped.lower() == "!help":
             product = "Codex CLI" if contact.peer_id == CODEX_PEER else "Claude Code"
-            await self.reply(contact, f"Это {product}: просто пишите вопрос. "
-                                      "!reset — начать разговор заново.")
+            help_text = f"Это {product}: просто пишите вопрос. !reset — начать разговор заново."
+            if contact.peer_id == CODEX_PEER and self.codex.sandbox != "read-only":
+                help_text += " На V8 можно попросить файл и выбрать у ответа «Скачать файл»."
+            await self.reply(contact, help_text)
             return
         if not stripped:
             return
-        log.info("вопрос %s от телефона: %d симв.", name, len(stripped))
-        log.debug("вопрос %s: %s", name, stripped[:300])
+        file_mb = 0
+        if contact.peer_id == CODEX_PEER:
+            # Берём профиль до ожидания своей очереди: телефон может отключиться.
+            file_mb = int(self.tmm("file_max_mb"))
+            if file_mb <= 0:
+                file_mb = self.cfg.render_source_max_mb or Config.render_source_max_mb
+        # Следующий запрос Codex может писать файл с тем же именем. Удерживаем
+        # очередь до сохранения всех вложений этого ответа в истории моста.
+        async with self._codex_turn if contact.peer_id == CODEX_PEER else nullcontext():
+            await self._answer_assistant(contact, stripped, bot, quote_images, file_mb)
+
+    async def _answer_assistant(self, contact: Contact, text: str, bot: Assistant,
+                                quote_images: list[str] | None, file_mb: int) -> None:
+        name = "Codex" if contact.peer_id == CODEX_PEER else "Claude"
+        log.info("вопрос %s от телефона: %d симв.", name, len(text))
+        log.debug("вопрос %s: %s", name, text[:300])
         await self.oscar.notify_typing(contact.uin, True)
         try:
             if quote_images is None:
-                answer = await bot.ask(stripped)
+                answer = await bot.ask(text)
             else:
-                answer = await bot.ask(stripped, quote_images=quote_images)
+                answer = await bot.ask(text, quote_images=quote_images)
             reply_images = bot.take_images()
+            reply_files = bot.take_files() if contact.peer_id == CODEX_PEER else ()
         except AssistantError as exc:
             log.warning("%s не ответил: %s", name, exc)
             await self.reply(contact, f"{name} не ответил: {exc}")
@@ -1813,6 +1838,20 @@ class Bridge:
                         await self.reply(contact, body + " — файл недоступен или превышает лимит вложений.")
                 else:
                     await self.oscar.deliver(contact.uin, body, forced=True, attach=f"photo:{number}")
+            for source in reply_files:
+                body = f"[файл] {source.name}"
+                if source.size == 0:
+                    await self.reply(contact, f"{body} — файл пуст.")
+                    continue
+                if source.size > file_mb * 1024 * 1024:
+                    await self.reply(contact, f"{body} — превышает лимит {file_mb} МБ.")
+                    continue
+                data = bot.file_bytes(source, maximum=file_mb * 1024 * 1024)
+                if data is None:
+                    await self.reply(contact, f"{body} — не удалось прочитать готовый файл.")
+                    continue
+                mid, attach = self.codex_history.add_file(contact.uin, source.name, data, text=body)
+                await self.oscar.deliver(contact.uin, body, forced=True, attach=attach, message_id=mid)
         finally:
             await self.oscar.notify_typing(contact.uin, False)
 
