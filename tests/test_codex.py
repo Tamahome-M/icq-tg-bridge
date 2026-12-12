@@ -304,6 +304,79 @@ async def run_generated(directory):
     print("  generated images: native result, later text and edited copy OK")
 
 
+async def run_files(directory):
+    folder = directory / "out" / "files"
+    folder.mkdir(parents=True)
+    (folder / "older.txt").write_text("unchanged")
+    private = directory.parent / "private.bin"
+    private.write_bytes(b"private")
+    title = "Отчёт за декабрь.pdf"
+    payload = b"\x00\xffpdf"
+
+    async def model(argv, text):
+        if text == "send":
+            (folder / title).write_bytes(payload)
+            (folder.parent / "unrequested.txt").write_text("temporary")
+            (folder / "subfolder").mkdir()
+            (folder / "subfolder" / "nested.txt").write_text("nested")
+            (folder / ".tmp").write_text("temporary")
+            (folder / "link").symlink_to(private)
+            os.link(private, folder / "hardlink")
+            os.mkfifo(folder / "pipe")
+        if text == "retry":
+            (folder / title).touch()
+        if text == "many":
+            for i in range(12):
+                (folder / f"{i}.bin").write_bytes(b"x")
+            (folder / ("я" * 100 + ".txt")).write_bytes(b"x")
+            (folder / "line\nbreak.txt").write_bytes(b"x")
+        if text == "nothing":
+            return result("Ответ")
+        if text == "failed":
+            (folder / "incomplete.bin").write_bytes(b"x")
+            return result("Ошибка", error=True)
+        return result("")
+
+    bot = CodexAssistant(workdir=str(directory), sandbox="podman", run=model)
+    assert "/work/out/files" in bot.system and str(directory) not in bot.system
+    assert await bot.ask("send") == "Готово."
+    [source] = bot.take_files()
+    assert source.name == title and source.size == len(payload)
+    assert bot.file_bytes(source, maximum=len(payload)) == payload and not bot.take_images()
+    assert bot.file_bytes(source, maximum=len(payload) - 1) is None
+    assert not bot.take_files()
+    (folder / title).write_bytes(b"x" * len(payload))
+    assert bot.file_bytes(source, maximum=len(payload)) is None
+    assert await bot.ask("nothing") == "Ответ" and not bot.take_files()
+    await bot.ask("retry")
+    [updated] = bot.take_files()
+    (folder / title).unlink()
+    (folder / title).symlink_to(private)
+    assert bot.file_bytes(updated, maximum=1024) is None
+    answer = await bot.ask("many")
+    assert "Осталось: 2" in answer and "неподходящим именем: 2" in answer
+    files = bot.take_files()
+    assert len(files) == 10 and all(bot.file_bytes(file, maximum=1) == b"x" for file in files)
+    try:
+        await bot.ask("failed")
+    except AssistantError:
+        pass
+    else:
+        raise AssertionError("failed turn succeeded")
+    assert not bot.take_files()
+    assert await bot.ask("nothing") == "Ответ" and not bot.take_files()
+
+    (directory / "out").rename(directory / "old")
+    (directory / "out").symlink_to(directory / "old", target_is_directory=True)
+    assert bot.file_bytes(files[0], maximum=1) is None
+    assert "недоступен" in await bot.ask("nothing") and not bot.take_files()
+    read_only = CodexAssistant(workdir=str(directory), sandbox="read-only", run=model)
+    assert "/out/files" not in read_only.system
+    assert await read_only.ask("nothing") == "Ответ" and not read_only.take_files()
+    assert read_only.file_bytes(files[0], maximum=1) is None
+    print("  files: explicit handoff, exact bytes, freshness, count and size limits, isolated paths OK")
+
+
 async def main():
     with tempfile.TemporaryDirectory(prefix="icq-codex-") as temp:
         directory = Path(temp)
@@ -315,6 +388,7 @@ async def main():
         assert not cfg.assistant_enabled and not Config().codex_enabled
         await run_adapter()
         await run_generated(directory / "imagegen")
+        await run_files(directory / "documents")
         await run_process(directory)
         await run_bridge(directory)
     if len(sys.argv)>1:

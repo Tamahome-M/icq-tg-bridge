@@ -83,6 +83,7 @@ class Assistant:
                  run=None):
         self.command = command
         self.workdir = workdir
+        self._output_root = os.path.realpath(workdir) if workdir else ""
         self.model = model
         self.effort = effort
         self.outdir = os.path.join(workdir, OUT_DIR) if workdir else ""
@@ -120,19 +121,19 @@ class Assistant:
                                                outdir=self.outdir)
 
     @contextmanager
-    def _image_dir(self, folders):
+    def _output_dir(self, folders, *, create=False):
         # Бот может менять каталоги. Каждый компонент открываем относительно
         # предыдущего дескриптора, включая каталог штатного генератора Codex.
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        os.makedirs(self.workdir, mode=0o700, exist_ok=True)
-        directory = os.open(self.workdir, os.O_RDONLY | os.O_DIRECTORY)
+        os.makedirs(self._output_root, mode=0o700, exist_ok=True)
+        directory = os.open(self._output_root, flags)
         try:
-            if folders == (OUT_DIR,):
-                try:
-                    os.mkdir(OUT_DIR, mode=0o700, dir_fd=directory)
-                except FileExistsError:
-                    pass
             for folder in folders:
+                if create or folders == (OUT_DIR,):
+                    try:
+                        os.mkdir(folder, mode=0o700, dir_fd=directory)
+                    except FileExistsError:
+                        pass
                 child = os.open(folder, flags, dir_fd=directory)
                 os.close(directory)
                 directory = child
@@ -146,7 +147,7 @@ class Assistant:
             return {}
         try:
             files = {}
-            with self._image_dir(folders) as directory, os.scandir(directory) as entries:
+            with self._output_dir(folders) as directory, os.scandir(directory) as entries:
                 for entry in entries:
                     if entry.name.lower().endswith(IMAGE_SUFFIXES):
                         try:
@@ -184,7 +185,7 @@ class Assistant:
             return None
         folders, name = stored
         try:
-            with self._image_dir(folders) as directory:
+            with self._output_dir(folders) as directory:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
                 with os.fdopen(fd, "rb") as source:
                     info = os.fstat(source.fileno())
