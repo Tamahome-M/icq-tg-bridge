@@ -110,7 +110,7 @@ Window::Window(const std::string &dir)
     connect(inputIndicator_->stateSource(), SIGNAL(signalKbStateChanged(int, bool)), this,
             SLOT(inputStateChanged(int, bool)));
     editor_ = new ZMultiLineEdit(this, true, 8);
-    systemMenu_ = new SystemMenu(this, contacts_, statusIcons_, messageIcons_);
+    systemMenu_ = new SystemMenu(this, statusIcons_);
     systemChrome_ = new SystemChrome(*this);
     connect(qApp, SIGNAL(signalAppThemeChange()), this, SLOT(systemThemeChanged()));
     connect(qApp, SIGNAL(signalThemeChange()), this, SLOT(systemThemeChanged()));
@@ -181,7 +181,7 @@ bool Window::systemMenuVisible() const {
         connectionProgressVisible() || (editor_ && !editor_->isHidden()))
         return false;
     View::Kind kind = view().kind;
-    return kind == View::Roster || kind == View::Menu || kind == View::Popup ||
+    return kind == View::Menu || kind == View::Popup ||
            kind == View::SettingsPage || kind == View::Choice || kind == View::Files ||
            kind == View::Templates || kind == View::AttachmentReview;
 }
@@ -283,8 +283,12 @@ void Window::back() {
 }
 void Window::home() {
     popupBackdrop_ = QPixmap();
-    stack_.clear();
-    stack_.push_back(View(View::Roster, u("Контакты")));
+    if (!stack_.empty() && stack_.front().kind == View::Roster)
+        stack_.resize(1);
+    else {
+        stack_.clear();
+        stack_.push_back(View(View::Roster, u("Контакты")));
+    }
     syncVideoVisibility();
     rebuildRoster();
 }
@@ -374,6 +378,8 @@ void Window::updateSystemStatusIcon() {
         unread() != 0);
 }
 void Window::applySettings() {
+    if (settingValue(settings_, "typing_sound").empty())
+        typingPeers_.clear();
     client_.configure(clientSettings(settings_, storage_->accountDir() + "/cache", quiet_));
     updateSystemStatusIcon();
     setUiLanguage(settingValue(settings_, "language"));
@@ -574,13 +580,6 @@ void Window::tick() {
             update();
         }
     }
-    if (!stack_.empty() && view().kind == View::Chat) {
-        ChatState &chat = chats_[view().uin];
-        if (chat.typingUntil && ms >= chat.typingUntil) {
-            chat.typingUntil = 0;
-            update();
-        }
-    }
 }
 void Window::inputStateChanged(int windowId, bool active) {
     inputIndicator_->activate(windowId, active);
@@ -752,6 +751,7 @@ void Window::drawHeader(QPainter &p) {
     QString title = locked_ ? u("Заблокировано")
                             : (editor_ && editor_->isVisible() ? editTitle_ : view().title);
     bool roster = view().kind == View::Roster && !locked_;
+    bool typing = false;
     if (roster) {
         unsigned total = 0, on = 0;
         for (size_t i = 0; i < contacts_.size(); ++i)
@@ -762,6 +762,7 @@ void Window::drawHeader(QPainter &p) {
             }
         title = QString::number(on) + "/" + QString::number(total);
     } else if (view().kind == View::Chat && !locked_ && !(editor_ && editor_->isVisible())) {
+        typing = typingPeers_.count(view().uin) != 0;
         title = name(view().uin);
         unsigned index = 0, count = 0;
         for (size_t i = 0; i < openChatOrder_.size(); ++i)
@@ -776,8 +777,10 @@ void Window::drawHeader(QPainter &p) {
     if (connectionProgressVisible()) {
         title = u("Подключение");
         roster = false;
+        typing = false;
     }
-    if (!locked_ && view().kind == View::Chat && chatLoading(view().uin, pending_, pendingUin_))
+    if (!typing && !locked_ && view().kind == View::Chat &&
+        chatLoading(view().uin, pending_, pendingUin_))
         title = u("Загрузка…");
     if (!locked_ && !connectionProgressVisible() && (!notice_.isEmpty() || !ticker_.isEmpty())) {
         title = notice_.isEmpty() ? ticker_ : notice_;
@@ -785,17 +788,21 @@ void Window::drawHeader(QPainter &p) {
             if (title[i] == '\n' || title[i] == '\r')
                 title[i] = QChar(' ');
         roster = false;
+        typing = false;
     }
     // Keep unread deliveries visible even inside another chat, a menu or PIN.
     if (unread())
         title = "[" + number(unread()) + "] " + title;
     int offset = settingNumber(settings_, "caption_offset") * width() / 100;
-    systemChrome_->drawHeader(p, QRect(0, 0, width(), 29), title, offset + (roster ? 20 : 0));
+    systemChrome_->drawHeader(p, QRect(0, 0, width(), 29), title,
+                              offset + (roster || typing ? 20 : 0));
     if (roster && !statusIcons_.isNull()) {
         unsigned own =
             connectionState_ == Event::Online ? settings_.getInt("status", 0) : 0xffffffffU;
         p.drawPixmap(systemChrome_->titleLeft(), 6, statusIcons_, statusIcon(own) * 16, 0, 16, 16);
-    }
+    } else if (typing)
+        p.drawPixmap(systemChrome_->titleLeft(), 6, messageIcons_, typingMessageIcon * 16, 0, 16,
+                     16);
 }
 void Window::drawFooter(QPainter &p) {
     QString left = u("Назад"), right = u("Выбрать");
@@ -885,6 +892,8 @@ ChatLayout Window::layoutMessage(const View &v, const Row &r) const {
                           hasIcon ? 17 : 0);
 }
 int Window::rowHeight(const Row &r) const {
+    if (view().kind == View::Roster)
+        return std::max(17, fontMetrics().height());
     if (view().context == "contact-info" && r.action == "info-avatar-view")
         return infoAvatar_.isNull() ? 30 : infoAvatar_.height() + 8;
     if (view().kind != View::Chat && view().kind != View::History &&
@@ -1061,7 +1070,9 @@ void Window::drawFrame(QPainter &p) {
         p.drawText(5, 32 - view().selected * 25, width() - 10, 100000, Qt::WordBreak,
                    view().rows[0].text);
         p.setClipping(false);
-    } else if (!systemMenuVisible())
+    } else if (view().kind == View::Roster)
+        drawRoster(p);
+    else if (!systemMenuVisible())
         drawList(p);
 }
 void Window::mediaPosition(unsigned int p, unsigned int d) {

@@ -12,8 +12,13 @@ public final class VideoLinkTest {
         java.lang.reflect.Method media = jimm.comm.Icq.class.getDeclaredMethod("mediaPairs", new Class[0]);
         media.setAccessible(true);
         int[] pairs = (int[]) media.invoke(null, new Object[0]);
-        int mode = 0;
-        for (int i = 0; i < pairs.length; i += 2) if (pairs[i] == 20) mode = pairs[i + 1];
+        int mode = 0, audioActions = 0;
+        for (int i = 0; i < pairs.length; i += 2) {
+            if (pairs[i] == 20) mode = pairs[i + 1];
+            if (pairs[i] == 24) audioActions = pairs[i + 1];
+        }
+        boolean v8 = VideoLinkTest.class.getResource("/jimm/CameraShot.class") != null;
+        check(audioActions == (v8 ? 1 : 0), "wrong audio attachment capability for this build");
         check(mode == 3, "client must announce both video actions to the bridge");
         check(url.equals(VideoLink.url(message)), "video URL was not extracted");
         check(VideoLink.start(message) == message.indexOf("[видео]("), "wrong label position");
@@ -44,6 +49,12 @@ public final class VideoLinkTest {
                 "audio label duplicated or caption lost");
         check(!VideoLink.hasVisibleURL(audio) && VideoLink.hasVisibleURL(audio + " Отсюда https://caption.test"),
                 "full recording URL and ordinary caption links must have separate actions");
+        String previewOnly = "[аудио]()\n[аудио Song]";
+        check(VideoLink.start(previewOnly) == 0 && VideoLink.url(previewOnly) == null
+                && VideoLink.visibleText(previewOnly).equals("[аудио Song]"),
+                "music without HTTP must retain its marker but no browser action");
+        check(VideoLink.start("Подпись: [аудио]()") == -1 && VideoLink.start("Подпись: " + audio) == -1,
+                "a marker in an ordinary file caption was treated as a music attachment");
         check(VideoLink.url("[аудио](not-a-url)") == null, "malformed audio URL accepted");
         System.out.println("PASS: labelled video links preserve captions and open the exact browser URL");
     }

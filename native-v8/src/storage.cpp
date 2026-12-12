@@ -74,7 +74,7 @@ void writeMessage(std::string &s, const MessageRecord &m) {
     number(s, (uint32_t)m.cookie);
     number(s, m.kind);
     number(s, m.delivery);
-    number(s, (m.silent ? 1 : 0) | (m.outgoing ? 2 : 0));
+    number(s, (m.silent ? 1 : 0) | (m.outgoing ? 2 : 0) | (m.music ? 4 : 0));
     field(s, m.nativeId);
     field(s, m.text);
     field(s, m.senderName);
@@ -94,6 +94,7 @@ MessageRecord readMessage(Reader &r) {
     unsigned flags = r.number();
     m.silent = flags & 1;
     m.outgoing = flags & 2;
+    m.music = flags & 4;
     m.nativeId = r.field(4096);
     m.text = r.field();
     m.senderName = r.field(4096);

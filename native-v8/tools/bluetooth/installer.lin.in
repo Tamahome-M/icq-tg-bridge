@@ -1,0 +1,105 @@
+#!/bin/sh
+# SAedition File Manager opens .lin with /bin/sh.
+unset LD_PRELOAD
+if [ -r /etc/initservices/services/ezxenv.sh ]; then
+    . /etc/initservices/services/ezxenv.sh
+fi
+bb=/bin/busybox
+title='TeleMotoMax Native @VERSION@'
+storage=/ezxlocal/download/mystuff
+app=$storage/TeleMotoMax-Native
+registry=/ezxlocal/download/appwrite/am
+packman=/usr/SYSqtapp/packman
+lock=/tmp/tmm-native-install.lock
+notify() { /usr/sbin/showNotify "$title" "$1" 1 101; }
+fail() { notify "$1"; exit 1; }
+
+/usr/sbin/showRadio "$title" "Выберите действие" "Установить или обновить" "Запустить без установки"
+choice=$?
+case "$choice" in 1|2) ;; *) exit 0 ;; esac
+
+umask 077
+work=$("$bb" mktemp -d /tmp/tmm-bt.XXXXXX) || fail "Нет места для распаковки"
+locked=no
+cleanup() {
+    cd /
+    "$bb" rm -rf "$work"
+    if [ "$locked" = yes ]; then "$bb" rmdir "$lock"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+if [ -e /tmp/v8-mods-install.lock ] || ! "$bb" mkdir "$lock" 2>/dev/null; then
+    fail "Уже запущена установка или временная копия клиента"
+fi
+locked=yes
+cd "$work" || exit 1
+"$bb" uudecode -o tmm-helper <<'TMM_HELPER' || fail "Не удалось распаковать установщик"
+@HELPER@
+TMM_HELPER
+actual=$("$bb" sha1sum tmm-helper) || fail "Не удалось прочитать установщик"
+[ "${actual%% *}" = '@HELPER_SHA1@' ] || fail "Файл повреждён при передаче"
+"$bb" chmod 700 tmm-helper || fail "Не удалось подготовить установщик"
+./tmm-helper --check-idle "$app" /proc || fail "Полностью закройте TeleMotoMax Native и повторите"
+
+package=$work/TeleMotoMax-Native-V8.pep
+"$bb" uudecode -o "$package" <<'TMM_PACKAGE' || fail "Не удалось извлечь пакет"
+@PEP@
+TMM_PACKAGE
+actual=$("$bb" sha1sum "$package") || fail "Не удалось прочитать пакет"
+[ "${actual%% *}" = '@PEP_SHA1@' ] || fail "Файл повреждён при передаче"
+
+if [ "$choice" = 2 ]; then
+    # The firmware tar matches a named directory without including its children.
+    "$bb" tar -xzf "$package" || fail "Не удалось распаковать клиент в память"
+    /bin/sh ./app/telemotomax.lin || fail "Не удалось запустить клиент"
+    exit 0
+fi
+
+[ -d "$storage" ] && [ -x "$packman/vinstaller" ] || fail "Недоступны память телефона или vInstaller"
+if [ -L "$app" ] || { [ -e "$app" ] && { [ ! -f "$app/telemotomax.lin" ] || [ ! -f "$app/telemotomax-native" ]; }; }; then
+    fail "Папка TeleMotoMax-Native уже занята"
+fi
+"$bb" cat >app.md5 <<'TMM_FILES' || fail "Нет места для проверки файлов"
+@APP_MD5@
+TMM_FILES
+# The existing installation may be from an earlier PEP. Check destinations
+# before vInstaller replaces them; personal data lives outside this directory.
+while read -r sum name; do
+    path=$app/$name
+    [ ! -e "$path" ] || [ -f "$path" ] || fail "Проверьте папку TeleMotoMax-Native"
+    while [ "$path" != "$app" ]; do
+        [ ! -L "$path" ] || fail "В папке приложения найдена ссылка"
+        path=${path%/*}
+    done
+done <app.md5
+
+verify_files() {
+    [ -x "$app/telemotomax-native" ] && [ -x "$app/telemotomax.lin" ] &&
+        (cd "$app" && "$bb" md5sum -c "$work/app.md5") >/dev/null 2>&1
+}
+verify_menu() {
+    found=no
+    for db in "$registry/UserRegistry" "$registry/InstalledDB"; do
+        "$work/tmm-helper" --repair-menu "$db" "$app"
+        case $? in 0) found=yes ;; 2) ;; *) return 1 ;; esac
+    done
+    [ "$found" = yes ] || return 2
+}
+if verify_files; then
+    verify_menu
+    case $? in
+        0) notify "Эта версия уже установлена"; exit 0 ;;
+        2) ;;
+        *) fail "Не удалось проверить запись в меню" ;;
+    esac
+fi
+free=$("$bb" df -k "$storage" | "$bb" awk 'END {print $(NF-2)}')
+case "$free" in ''|*[!0-9]*) fail "Не удалось узнать объём свободной памяти" ;; esac
+[ "$free" -ge @FREE_KIB@ ] || fail "Для установки нужно @FREE_KIB@ КиБ в памяти телефона"
+(cd "$packman" && umask 022 && ./vinstaller "$package") || fail "Ошибка при установке в vInstaller"
+# The V8 installer also exits successfully after cancellation.
+verify_files || fail "Файлы этой версии не установлены полностью"
+verify_menu || fail "Файлы установлены, но запись в меню не найдена или повреждена"
+"$bb" killall am >/dev/null 2>&1 || :
+notify "Установлено. Откройте TeleMotoMax Native из меню"
+exit 0

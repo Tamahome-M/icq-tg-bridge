@@ -148,10 +148,12 @@ void Window::chatMenu() {
         row(v, "Цитировать сюда", "quote-here", id);
     if (message && !message->token.empty() && (message->kind == 1 || message->kind == 2))
         row(v, "Показать фото", "photo", id);
-    if (message && (!message->url.empty() || (!message->token.empty() && message->kind == 2)))
+    if (message && (message->hasVideoUrl() || (!message->token.empty() && message->kind == 2)))
         row(v, "Смотреть видео", "video-menu", id);
-    if (message && !message->token.empty() && message->kind == 3)
+    if (message && !message->token.empty() && (message->kind == 3 || message->music))
         row(v, "Прослушать", "voice", id);
+    if (message && message->music && !message->url.empty())
+        row(v, "Полная запись", "audio-browser", id);
     if (message && !message->token.empty() && message->kind == 4)
         row(v, "Скачать файл", "file", id);
     row(v, "Ответ...", "compose", id); // 1
@@ -184,14 +186,16 @@ void Window::messageMenu() {
         quoting = quoting || i->second == "quote";
     if (!quoteId_.empty() && !quoting)
         row(v, "Цитировать сюда", "quote-here", v.uin);
-    if (message && !message->url.empty())
+    if (message && message->hasVideoUrl())
         row(v, "Смотреть видео", "video-menu", v.uin);
+    if (message && message->music && !message->url.empty())
+        row(v, "Полная запись", "audio-browser", v.uin);
     if (message && !message->token.empty()) {
         if (message->kind == 1 || message->kind == 2)
             row(v, "Показать фото", "photo", v.uin);
         if (message->kind == 2 && message->url.empty())
             row(v, "Смотреть видео", "video-menu", v.uin);
-        if (message->kind == 3)
+        if (message->kind == 3 || message->music)
             row(v, "Прослушать", "voice", v.uin);
         if (message->kind == 4)
             row(v, "Скачать файл", "file", v.uin);

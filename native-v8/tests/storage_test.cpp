@@ -110,9 +110,10 @@ int main() {
     m.text = "Привет";
     m.nativeId = "tg:123:456";
     m.token = std::string("\0\1\xff", 3);
-    m.url = "http://local/video";
+    m.url = "http://local/audio";
     m.senderName = "Имя";
-    m.kind = 3;
+    m.kind = 4;
+    m.music = true;
     m.silent = true;
     m.outgoing = true;
     assert(a.appendHistory(m.uin, m, error));
@@ -120,6 +121,7 @@ int main() {
     assert(a.appendHistory(m.uin, m, error));
     assert(a.loadHistory(m.uin, messages));
     assert(messages.size() == 1);
+    assert(messages[0].music && messages[0].kind == 4 && messages[0].url == m.url);
     assert(messages[0].delivery == 2 && messages[0].token == m.token &&
            messages[0].cookie == m.cookie && messages[0].discussionUin == m.discussionUin);
     MessageRecord late = m;

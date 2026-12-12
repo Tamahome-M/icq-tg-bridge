@@ -852,10 +852,11 @@ class Bridge:
         file_max_mb профиля телефона."""
         contact = self.storage.contact_by_uin(uin)
         kind, _, ident = attach.partition(":")
-        if contact is None or kind != "file" or not ident.isdigit():
+        if contact is None or kind not in ("file", "audio") or not ident.isdigit():
             return None
         limit = int(self.tmm("file_max_mb")) * 1024 * 1024
-        got = await self.side_for(contact.peer_id).file_bytes(contact.peer_id, int(ident), limit)
+        got = await self.side_for(contact.peer_id).file_bytes(
+            contact.peer_id, int(ident), limit, audio_only=kind == "audio")
         if not got:
             return None
         name, data = got

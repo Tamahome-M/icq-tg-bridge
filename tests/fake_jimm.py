@@ -69,7 +69,7 @@ class FakeJimm:
                   "video_height": 5, "video_kbps": 6, "video_seconds": 7, "video_rotate": 8,
                   "voice_kbps": 9, "voice_seconds": 10, "photo_max_kb": 11,
                   "roster_limit": 13, "video_mode": 20, "video_codec": 21,
-                  "video_max_mb": 22, "bart_parts16": 23}
+                  "video_max_mb": 22, "bart_parts16": 23, "audio_actions": 24}
 
     async def client_info(self, platform: str, width: int, height: int, memory_kb: int,
                           media: dict | None = None) -> None:
@@ -618,7 +618,7 @@ class FakeJimm:
         return await self._request_bart(uin, C.BART_PHOTO, token, timeout)
 
     async def _request_bart(self, uin: int, bart_type: int, digest: bytes,
-                            timeout: float, parts: bool = False) -> dict:
+                            timeout: float, parts: bool = False, *, expect_error: bool = False) -> dict:
         await self.request_service(C.SSBI)
         redirect = await self.expect(C.OSERVICE, C.SERVICE_REDIRECT, timeout)
         tlvs = redirect.reader().tlvs(3)
@@ -637,6 +637,9 @@ class FakeJimm:
             body = (pstr8(str(uin).encode()) + b"\x01" + struct.pack(">H", bart_type)
                     + bytes([self.bart_flags]) + bytes([len(digest)]) + digest)
             await self.send_snac(C.SSBI, C.SSBI_ICQ_REQ, body)
+            if expect_error:
+                error = await self.expect(C.SSBI, 0x0001, timeout)
+                return {"error": error.reader().u16()}
             chunks: list[bytes] = []
             got_uin = 0
             while True:

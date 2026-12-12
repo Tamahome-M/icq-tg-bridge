@@ -76,7 +76,7 @@ int main() {
     const std::map<unsigned, unsigned> large = mediaSettings(s);
     assert(large.find(7)->second == 3600 && large.find(6)->second == 1024 &&
            large.find(12)->second == 65535 && large.find(22)->second == 512 &&
-           large.find(23)->second == 1);
+           large.find(23)->second == 1 && large.find(24)->second == 1);
     assert(videoLimitKB(s) == 524288);
     s.set("video_kb", "8192");
     assert(!mediaSettings(s).count(22));

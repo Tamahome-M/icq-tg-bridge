@@ -21,11 +21,12 @@ struct MessageRecord {
     uint32_t uin, sourceUin, discussionUin, time;
     uint64_t cookie;
     unsigned kind, delivery;
-    bool silent, outgoing;
+    bool silent, outgoing, music;
     std::string nativeId, text, senderName, token, url;
     MessageRecord()
         : uin(0), sourceUin(0), discussionUin(0), time(0), cookie(0), kind(0), delivery(0),
-          silent(false), outgoing(false) {}
+          silent(false), outgoing(false), music(false) {}
+    bool hasVideoUrl() const { return !music && !url.empty(); }
 };
 struct ClientConfig {
     std::string host, uin, password, psk, dnsServer, cacheDir, ssiEncoding, network, profile;

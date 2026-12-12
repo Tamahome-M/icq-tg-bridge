@@ -2,6 +2,7 @@
 #define TMM_STATUS_ICON_H
 #include <stdint.h>
 namespace tmm {
+enum { typingMessageIcon = 4 }; // Java's imgTyping in messages.png.
 // The same horizontal statuses.png atlas and priority as Java's JimmUI/Util.
 inline unsigned statusIcon(uint32_t status) {
     if (status == 0xffffffffU)

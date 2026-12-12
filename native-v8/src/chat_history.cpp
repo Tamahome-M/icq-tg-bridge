@@ -45,10 +45,13 @@ HistoryMerge mergeChatHistory(std::vector<MessageRecord> &current,
         do {
             result.oldPositions[cursor] = merged.size();
             MessageRecord existing = current[cursor++];
-            if (page[p].kind && existing.kind == page[p].kind && !page[p].token.empty())
-                existing.token = page[p].token;
-            if (!page[p].url.empty() && existing.kind == page[p].kind)
-                existing.url = page[p].url;
+            if (existing.kind == page[p].kind) {
+                if (page[p].kind && !page[p].token.empty())
+                    existing.token = page[p].token;
+                if (!page[p].url.empty() || existing.music || page[p].music)
+                    existing.url = page[p].url;
+                existing.music = page[p].music;
+            }
             if (page[p].discussionUin)
                 existing.discussionUin = page[p].discussionUin;
             merged.push_back(existing);

@@ -28,6 +28,13 @@ def version(source):
     return value
 
 
+def release_files(source):
+    number = version(source)
+    if tuple(map(int, number.split("."))) < (0, 1, 25):
+        return FILES
+    return FILES + (f"TeleMotoMax-{number}.lin",)
+
+
 def source_hash(source):
     native = source / "native-v8"
     files = [p for name in ("src", "tools", "sounds", "resources", "VERSION", "Makefile", "telemotomax.lin", "collect-log.lin", "collect-log-xp.cmd", "install-status-icons.lin", "restore-status-icons.lin", "README.md", "features.tsv")
@@ -54,13 +61,13 @@ def release_url(source, repo):
 def make_manifest(source, dist):
     return {"schema": 1, "version": version(source), "source_sha256": source_hash(source),
             "files": {name: {"size": (dist/name).stat().st_size,
-                             "sha256": hashlib.sha256((dist/name).read_bytes()).hexdigest()} for name in FILES}}
+                             "sha256": hashlib.sha256((dist/name).read_bytes()).hexdigest()} for name in release_files(source)}}
 
 
 def validate_manifest(source, manifest):
     if (not isinstance(manifest, dict) or manifest.get("schema") != 1 or manifest.get("version") != version(source)
             or manifest.get("source_sha256") != source_hash(source) or not isinstance(manifest.get("files"), dict)
-            or set(manifest["files"]) != set(FILES)):
+            or set(manifest["files"]) != set(release_files(source))):
         raise ValueError("Native release does not match these sources; increment native-v8/VERSION")
     for record in manifest["files"].values():
         if not isinstance(record, dict) or type(record.get("size")) is not int or not 0 < record["size"] <= MAX_FILE or not re.fullmatch(r"[a-f0-9]{64}", str(record.get("sha256", ""))):
@@ -74,7 +81,7 @@ def download(source, repo, dest):
     dest = dest.absolute(); dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".tmm-native-", dir=dest.parent) as temporary:
         staged = Path(temporary)/"dist"; staged.mkdir()
-        for name in FILES:
+        for name in release_files(source):
             record = manifest["files"][name]; data = common.read_url(url + name, record["size"])
             if len(data) != record["size"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
                 raise ValueError(f"Native release integrity error: {name}")
@@ -116,16 +123,23 @@ def publish(source, repo, dist, target):
     (dist/MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
     if not target: target = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     if release is None:
+        instructions = [
+            f"Нативный клиент Motorola V8 / SAedition {version(source)}.",
+            "Для установки через vInstaller откройте TeleMotoMax-Native-V8.pep. "
+            "Для ручной установки распакуйте TeleMotoMax-Native-V8.tar.gz.",
+        ]
+        for name in release_files(source):
+            if name.endswith(".lin"):
+                instructions.insert(1, f"Для установки по Bluetooth передайте {name} на телефон "
+                                       "и запустите из файлового менеджера.")
+        instructions.append("Манифест содержит SHA-256 исходников и установочных файлов.")
         payload = {"tag_name": tag, "target_commitish": target, "draft": True,
                    "name": f"TeleMotoMax Native V8 {version(source)}",
-                   "body": "Отдельный нативный клиент Motorola V8 / SAedition. Java-сборки выпускаются отдельно.\n\n"
-                           "PEP — установка через vInstaller; tar.gz — ручная установка. Инструкция внутри архива. "
-                           "Манифест содержит SHA-256 исходников и пакетов.\n\n"
-                           "Первая нативная версия: аппаратные функции требуют проверки на телефоне."}
+                   "body": "\n\n".join(instructions)}
         release = common.api(owner, "releases", token, method="POST", data=json.dumps(payload).encode())
     existing = {a["name"]: a for a in release["assets"]}
     upload = release["upload_url"].split("{", 1)[0]
-    for name in (*FILES, MANIFEST):
+    for name in (*release_files(source), MANIFEST):
         data = (dist/name).read_bytes()
         if name in existing:
             asset = existing[name]

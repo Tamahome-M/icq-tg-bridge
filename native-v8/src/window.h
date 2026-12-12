@@ -12,6 +12,7 @@
 #include "capture.h"
 #include "media_cache.h"
 #include <map>
+#include <set>
 #include <vector>
 #include <time.h>
 class ZMultiLineEdit;
@@ -27,8 +28,10 @@ struct Row {
     std::string action;
     uint32_t uin;
     unsigned value;
+    int rosterIndex;
+    bool pinnedUnread;
     Row(const QString &t = QString::null, const std::string &a = "", uint32_t u = 0, unsigned v = 0)
-        : text(t), action(a), uin(u), value(v) {}
+        : text(t), action(a), uin(u), value(v), rosterIndex(-1), pinnedUnread(false) {}
 };
 struct View {
     enum Kind {
@@ -65,10 +68,10 @@ struct View {
 struct ChatState {
     std::vector<MessageRecord> messages;
     unsigned unread, historyRequest, historyOffset, historyBoundary;
-    unsigned long typingUntil, stamp;
+    unsigned long stamp;
     bool loaded, historyStarted, historyMore, historyLoaded, historyQueued;
     ChatState()
-        : unread(0), historyRequest(0), historyOffset(0), historyBoundary(0), typingUntil(0),
+        : unread(0), historyRequest(0), historyOffset(0), historyBoundary(0),
           stamp(0), loaded(false), historyStarted(false), historyMore(false), historyLoaded(false),
           historyQueued(false) {}
 };
@@ -146,6 +149,7 @@ class Window : public QWidget {
     uint32_t infoAvatarUin_;
     std::vector<ContactRecord> contacts_;
     std::map<uint32_t, ChatState> chats_;
+    std::set<uint32_t> typingPeers_;
     std::vector<View> stack_;
     std::vector<EditorState> editorParents_;
     std::map<std::string, bool> collapsed_;
@@ -203,6 +207,7 @@ class Window : public QWidget {
     void showHistory(View &);
     void search(bool all = false, bool more = false);
     void showResults(const Event &);
+    void refreshAllChats(View &, const Event *page = 0);
     void showInfo(const Event &);
     void phonebookPage(uint32_t offset);
     void showPhonebook(const Event &);
@@ -276,6 +281,7 @@ class Window : public QWidget {
     void update();
     void drawFrame(QPainter &);
     void drawList(QPainter &);
+    void drawRoster(QPainter &);
     void drawHeader(QPainter &);
     void drawFooter(QPainter &);
 };

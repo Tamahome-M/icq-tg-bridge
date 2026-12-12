@@ -528,11 +528,11 @@ public class Icq implements Runnable
 			MEDIA_VIDEO_ROTATE = 8, MEDIA_VOICE_KBPS10 = 9, MEDIA_VOICE_SEC = 10, MEDIA_PHOTO_KB = 11,
 			MEDIA_VIDEO_KB = 12, MEDIA_ROSTER_LIMIT = 13, MEDIA_EXPRESS = 14,
 			MEDIA_MAX = 15, MEDIA_TELEGRAM = 16, MEDIA_MAX_ROSTER_LIMIT = 17,
-			MEDIA_EXPRESS_ROSTER_LIMIT = 18, MEDIA_CLIENT_VERSION = 19, MEDIA_VIDEO_MODE = 20;
+			MEDIA_EXPRESS_ROSTER_LIMIT = 18, MEDIA_CLIENT_VERSION = 19, MEDIA_VIDEO_MODE = 20, MEDIA_AUDIO_ACTIONS = 24;
 
 	private static int[] mediaPairs()
 	{
-		int[] out = new int[40];
+		int[] out = new int[42];
 		int n = 0;
 		// Версия клиента — первой парой: сведения о телефоне уходят раньше
 		// способностей, а мосту версия нужна уже при сборке контакт-листа
@@ -540,6 +540,9 @@ public class Icq implements Runnable
 		n = pair(out, n, MEDIA_CLIENT_VERSION, TMM_VERSION_MAJOR * 100 + TMM_VERSION_MINOR);
 		// 3 — выбор между встроенным плеером и браузером (0.79+).
 		n = pair(out, n, MEDIA_VIDEO_MODE, 3);
+//#sijapp cond.if modules_MOTOMAGX="true"#
+		n = pair(out, n, MEDIA_AUDIO_ACTIONS, 1);
+//#sijapp cond.end#
 		int[] size = jimm.Options.mediaSize(jimm.Options.OPTION_MEDIA_PHOTO_SIZE);
 		if (size != null) { out[n++] = MEDIA_PHOTO_W; out[n++] = size[0]; out[n++] = MEDIA_PHOTO_H; out[n++] = size[1]; }
 		n = pair(out, n, MEDIA_PHOTO_Q, jimm.Options.getInt(jimm.Options.OPTION_MEDIA_PHOTO_QUALITY));

@@ -1,5 +1,8 @@
 """Reproducible native V8 tar/PEP packages; explicit public file allowlist."""
 import argparse
+import binascii
+import configparser
+import hashlib
 import gzip
 import io
 from pathlib import Path
@@ -41,10 +44,13 @@ def version():
     return text
 
 
-def inputs(binary):
-    header = binary.read_bytes()[:52]
+def check_arm(header):
     if len(header) < 52 or header[:6] != b"\x7fELF\x01\x01" or header[18:20] != b"\x28\x00":
         raise ValueError("Expected a little-endian ELF32 ARM executable")
+
+
+def inputs(binary):
+    check_arm(binary.read_bytes()[:52])
     for name, path in ASSETS.items():
         if name.endswith(".mp3"):
             check_sound(path)
@@ -59,10 +65,10 @@ def inputs(binary):
     return result
 
 
-def archive(files):
+def archive(files, format=tarfile.USTAR_FORMAT):
     buffer = io.BytesIO()
     with gzip.GzipFile(fileobj=buffer, mode="wb", filename="", mtime=0) as compressed:
-        with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as output:
+        with tarfile.open(fileobj=compressed, mode="w", format=format) as output:
             directories = set()
             for name in files:
                 for parent in Path(name).parents:
@@ -76,7 +82,61 @@ def archive(files):
     return buffer.getvalue()
 
 
-def build(binary, output):
+def uuencode(data, name):
+    # SAedition's BusyBox corrupts some padded base64 payloads. Its traditional
+    # uu decoder works, including when File Manager supplies the shell on stdin.
+    lines = [binascii.b2a_uu(data[i:i + 45], backtick=True) for i in range(0, len(data), 45)]
+    return f"begin 644 {name}\n" + b"".join(lines).decode("ascii") + "`\nend"
+
+
+def build_phone(source, output, helper):
+    # Read only regular release files. The handset PEP deliberately omits PC-only files.
+    files = {}
+    omitted = {"app/README.md", "app/features.tsv", "app/collect-log-xp.cmd"}
+    with tarfile.open(source, "r:gz") as release:
+        for item in release:
+            if item.isdir():
+                continue
+            name = item.name
+            if (not item.isfile() or item.size > 2097152 or ".." in Path(name).parts or
+                    not re.fullmatch(r"(?:app/[\w.-]+(?:/[\w.-]+)*|description\.ini|icon\.png)", name, re.ASCII)
+                    or name in files):
+                raise ValueError(f"Unexpected file in native PEP: {name}")
+            if name not in omitted:
+                files[name] = release.extractfile(item).read(), bool(item.mode & 0o111)
+    payload = archive(files, format=tarfile.GNU_FORMAT)
+    meta = configparser.ConfigParser(interpolation=None)
+    meta.read_string(files["description.ini"][0].decode("utf-8"))
+    app = meta["InstallApp"]
+    if (dict(meta["Actions"]) != {"installapp": "1", "addapptomenu": "1"} or
+            app["Name"] != "TeleMotoMax Native" or app["Exec"] != "telemotomax.lin" or
+            app["InstallPath"] != "/ezxlocal/download/mystuff/TeleMotoMax-Native/" or
+            not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", app["Version"])):
+        raise ValueError("Unexpected TeleMotoMax PEP metadata")
+    runtime = {name[4:]: data for name, (data, _) in files.items() if name.startswith("app/")}
+    helper_data = helper.read_bytes()
+    check_arm(runtime["telemotomax-native"][:52])
+    check_arm(helper_data[:52])
+    if not runtime["telemotomax.lin"].startswith(b"#!/bin/sh\n") or runtime["icon.png"] != files["icon.png"][0]:
+        raise ValueError("Unexpected native launcher or icon")
+    checks = "".join(f"{hashlib.md5(data).hexdigest()}  {name}\n" for name, data in sorted(runtime.items()))
+    template = (ROOT / "tools/bluetooth/installer.lin.in").read_text(encoding="utf-8")
+    replacements = {
+        "VERSION": app["Version"],
+        "APP_MD5": checks.rstrip("\n"),
+        "PEP_SHA1": hashlib.sha1(payload).hexdigest(),
+        "HELPER_SHA1": hashlib.sha1(helper_data).hexdigest(),
+        "PEP": uuencode(payload, "TeleMotoMax-Native-V8.pep"),
+        "HELPER": uuencode(helper_data, "tmm-helper"),
+        # vInstaller also needs room for its temporary copy of the package.
+        "FREE_KIB": str(max(2048, (sum(map(len, runtime.values())) + len(payload) + 1023) // 1024 + 256)),
+    }
+    rendered = re.sub(r"@([A-Z0-9_]+)@", lambda match: replacements[match[1]], template)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(rendered.encode("utf-8"))
+
+
+def build(binary, output, helper=None):
     app = {name: (path.read_bytes(), name == "telemotomax-native" or name.endswith(".lin")) for name, path in inputs(binary).items()}
     output.mkdir(parents=True, exist_ok=True)
     (output / "TeleMotoMax-Native-V8.tar.gz").write_bytes(archive({"TeleMotoMax-Native/" + n: v for n, v in app.items()}))
@@ -103,13 +163,16 @@ ParentFolderID = AM_ROOT_FOLDER
     pep = {"app/" + n: v for n, v in app.items()}
     pep["description.ini"] = (description.encode(), False)
     pep["icon.png"] = (ASSETS["icon.png"].read_bytes(), False)
-    (output / "TeleMotoMax-Native-V8.pep").write_bytes(archive(pep))
+    package = output / "TeleMotoMax-Native-V8.pep"
+    package.write_bytes(archive(pep))
+    build_phone(package, output / f"TeleMotoMax-{version()}.lin", helper or binary.with_name("tmm-helper"))
     print(f"Native {version()} packages: {output}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--helper", type=Path, help="built ARM tmm-helper (defaults to the binary directory)")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    build(args.binary, args.output)
+    build(args.binary, args.output, args.helper)

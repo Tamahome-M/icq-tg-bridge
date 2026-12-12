@@ -88,9 +88,19 @@ def attachment_tokens(attach: str, token_for, albums: bool) -> bytes:
     return b"".join(tokens) if all(tokens) else b""
 
 
+def attachment_kind(attach: str, audio_files: bool) -> int:
+    if attach.startswith("file:") or (audio_files and attach.startswith("audio:")):
+        return C.ATTACH_FILE
+    if attach.startswith(("voice:", "audio:")):
+        return C.ATTACH_VOICE
+    if attach.startswith("video:"):
+        return C.ATTACH_VIDEO
+    return C.ATTACH_PHOTO
+
+
 def history_records(rows: list[tuple], max_bytes: int, token_for,
                     threads: bool = False, quotes: bool = False, albums: bool = False,
-                    page_more: bool | None = None) -> bytes:
+                    page_more: bool | None = None, *, audio_files: bool = False) -> bytes:
     """Записи истории для TeleMotoMax: длина текста (2 байта), UTF-8, флаг
     и, если бит 1 флага взведён, 16-байтный токен вложения; бит 2 —
     это видео (превью и ролик), бит 3 — голосовое, оба разом (0x07) —
@@ -114,13 +124,8 @@ def history_records(rows: list[tuple], max_bytes: int, token_for,
         rec = struct.pack(">H", len(raw)) + raw
         mark = (0x08 if mine else 0) | (0x10 if thread_uin else 0) | (0x20 if ref else 0)
         if token:
-            flag = 0x01
-            if attach.startswith("video:"):
-                flag = 0x03
-            elif attach.startswith(("voice:", "audio:")):
-                flag = 0x05
-            elif attach.startswith("file:"):
-                flag = 0x07               # биты 2 и 4 разом — документ
+            # Бит 0 сообщает о токене, следующие два бита — вид вложения (с нуля).
+            flag = 1 | ((attachment_kind(attach, audio_files) - 1) << 1)
             if len(token) > 16:
                 rec += bytes([flag | mark | 0x40, len(token) // 16]) + token
             else:

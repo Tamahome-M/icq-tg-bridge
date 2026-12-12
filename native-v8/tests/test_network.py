@@ -129,6 +129,12 @@ async def scenario(executable, folder, encryption, md5):
         roster = await phone.wait(lambda e: e.get('type') == 1)
         assert any(c['uin'] == who and c['name'] == 'Мама' and c['group'] == 'Telegram/Семья' for c in roster['contacts']), roster
         await phone.wait(lambda e: e.get('type') == 2 and e.get('uin') == second)
+        # A roster contact can begin typing before the handset opens their chat.
+        # Exercise the real bridge's ICBM 04/14 encoder and the native decoder.
+        for peer, active in ((who, True), (second, True), (who, False), (second, False)):
+            await server.notify_typing(peer, active)
+            event = await phone.wait(lambda e: e.get('type') == 5)
+            assert (event['uin'], bool(event['flag']), event['generation']) == (peer, active, 1), event
         # The four-byte user-info trailer also belongs to departed records.
         # A stale parser read it as an empty next UIN and reconnected.
         icon_hash_of = server.icon_hash

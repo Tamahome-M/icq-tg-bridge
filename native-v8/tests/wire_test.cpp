@@ -53,6 +53,27 @@ int main() {
             1000001, rows, more);
     assert(more && rows.size() == 1 && rows[0].kind == 4 && rows[0].outgoing &&
            rows[0].discussionUin == 1000002 && rows[0].nativeId == be64(987));
+    const std::string track = "[аудио Track.mp3]", url = "https://bridge.test/a/track?key=abc";
+    const std::string musicToken(16, 'M');
+    for (unsigned linked = 0; linked < 2; ++linked) {
+        const std::string musicUrl = linked ? url : "";
+        const std::string marked = "[аудио](" + musicUrl + ")\n" + track;
+        Snac music = s;
+        music.data = be64(50) + be16(1) + p8("1000001") + be16(0) + be16(0) +
+                     tlv(2, messageBody(marked)) + tlv(0x9001, std::string(1, 4) + musicToken);
+        m = incoming(music, ack);
+        assert(m.music && !m.hasVideoUrl() && m.kind == 4 && m.token == musicToken &&
+               m.url == musicUrl && m.text == track);
+        rows.clear();
+        history(p16(marked) + std::string(1, 7) + musicToken, 1000001, rows, more);
+        assert(rows.size() == 1 && rows[0].music && rows[0].url == musicUrl &&
+               rows[0].token == musicToken && rows[0].text == track);
+    }
+    rows.clear();
+    history(p16("[аудио](invalid)\n" + track) + std::string(1, 7) + musicToken +
+                p16("[аудио](" + url + ")\n" + track) + std::string(1, 5) + musicToken,
+            1000001, rows, more);
+    assert(!rows[0].music && rows[0].url.empty() && !rows[1].music && rows[1].kind == 3);
     const std::string photos = std::string(16, 'a') + std::string(16, 'b') + std::string(16, 'c');
     s.data += tlv(0x9001, std::string(1, 1) + photos);
     m = incoming(s, ack);

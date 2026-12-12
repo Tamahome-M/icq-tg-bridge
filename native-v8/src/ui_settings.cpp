@@ -467,6 +467,7 @@ std::map<unsigned, unsigned> mediaSettings(const Settings &s) {
     if (limitKB > 65535)
         m[22] = limitKB / 1024;
     m[23] = 1; // Supports BART replies with u16 part/total counters.
+    m[24] = 1; // One music attachment offers a BART voice preview and the original file.
     for (unsigned i = 0; i < 2; ++i) {
         std::string v = settingValue(s, i ? "video_size" : "photo_size");
         size_t x = v.find('x');
