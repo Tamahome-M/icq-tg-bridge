@@ -29,8 +29,9 @@ struct Row {
     uint32_t uin;
     unsigned value;
     int rosterIndex;
+    bool pinnedUnread;
     Row(const QString &t = QString::null, const std::string &a = "", uint32_t u = 0, unsigned v = 0)
-        : text(t), action(a), uin(u), value(v), rosterIndex(-1) {}
+        : text(t), action(a), uin(u), value(v), rosterIndex(-1), pinnedUnread(false) {}
 };
 struct View {
     enum Kind {

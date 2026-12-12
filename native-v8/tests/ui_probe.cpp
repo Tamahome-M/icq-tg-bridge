@@ -111,11 +111,16 @@ class UiProbe {
         require(!w.systemMenuVisible() && paintedSprites(w, atlas, sprite, 29, 294) > 0,
                 "contact list paints the Java atlas cell in its body");
     }
-    static void contactSprite(Window &w, uint32_t peer, const QPixmap &atlas, int sprite) {
+    static void contactSprite(Window &w, uint32_t peer, const QPixmap &atlas, int sprite,
+                              unsigned occurrence = 0) {
         const int line = std::max(17, w.fontMetrics().height());
         for (unsigned i = 0; i < w.view().rows.size(); ++i) {
             if (w.view().rows[i].uin != peer)
                 continue;
+            if (occurrence) {
+                --occurrence;
+                continue;
+            }
             const int y = 29 + (int(i) - w.view().top) * line + (line - 16) / 2;
             require(paintedSprites(w, atlas, sprite, y, y + 1) == 1,
                     "correct peer row paints the expected Java sprite");
@@ -196,7 +201,8 @@ class UiProbe {
         w.generation_ = 123;
         w.collapsed_["Telegram"] = false;
         w.home();
-        require(w.view().rows.size() == 3 && w.view().rows[groupIndex(w, "Telegram")].text.find("(2/2)") >= 0,
+        require(w.view().rows.size() == 4 &&
+                    w.view().rows[groupIndex(w, "Telegram")].text.find("(2/2)") >= 0,
                 "disconnect fixture starts with online contacts and a live group counter");
         w.mainMenu();
         require(w.activateJavaMenu(Row(QString::null, "disconnect")),
@@ -290,7 +296,8 @@ class UiProbe {
     static void rosterSorting(Window &w, uint32_t alice, uint32_t bob) {
         const std::string sort = settingValue(w.settings_, "sort_by"),
                           grouped = settingValue(w.settings_, "use_groups"),
-                          hidden = settingValue(w.settings_, "hide_offline");
+                          hidden = settingValue(w.settings_, "hide_offline"),
+                          hideEmpty = settingValue(w.settings_, "hide_empty");
         const uint32_t aliceStatus = w.contact(alice)->status, bobStatus = w.contact(bob)->status;
         const std::string aliceName = w.contact(alice)->name, bobName = w.contact(bob)->name;
         w.settings_.set("sort_by", "status");
@@ -305,38 +312,55 @@ class UiProbe {
         w.view().selected = 1;
         const unsigned long alert = w.lastAlert_;
         w.incoming(message(bob, 304, true));
-        require(w.view().rows[0].uin == bob && w.view().rows[0].value == 1 &&
-                    w.view().rows[2].uin == alice && w.lastAlert_ == alert,
-                "silent unread offline chat moves above read online chat in its group");
-        require(w.view().selected == 2 && w.view().rows[w.view().selected].uin == alice,
-                "unread reorder preserves the selected contact");
+        require(w.view().rows.size() == 4 && w.view().rows[0].uin == bob &&
+                    groupIndex(w, "Telegram") == 1 && w.view().rows[2].uin == bob &&
+                    w.view().rows[3].uin == alice && w.lastAlert_ == alert,
+                "silent offline arrival moves to the top both globally and within Telegram");
+        require(w.unread() == 1 && w.view().rows[0].value == 1 &&
+                    w.view().rows[1].value == 1 && w.view().rows[2].value == 1,
+                "both rows and the group show the same single unread message");
+        require(w.view().selected == 3, "arrival preserves the selected read contact");
         w.settings_.set("sort_by", "name");
-        w.rebuildRoster();
-        require(w.view().rows[0].uin == bob && w.view().rows[2].uin == alice,
-                "unread priority precedes alphabetical sorting");
         w.settings_.setInt("hide_offline", 1);
         w.rebuildRoster();
-        require(w.view().rows.size() == 3 && w.view().rows[0].uin == bob,
-                "hidden offline chat remains visible at top while unread");
+        require(w.view().rows.size() == 4 && w.view().rows[0].uin == bob &&
+                    w.view().rows[2].uin == bob && w.view().rows[3].uin == alice,
+                "both unread rows precede read peers with alphabetical sort and offline filtering");
         w.settings_.setInt("use_groups", 0);
         w.rebuildRoster();
         require(w.view().rows.size() == 2 && w.view().rows[0].uin == bob &&
                     w.view().rows[1].uin == alice,
-                "flat contact list also puts unread chats first");
+                "flat list shows the unread peer once at the top");
         w.settings_.setInt("use_groups", 1);
         w.settings_.set("sort_by", "status");
+        w.rebuildRoster();
+        w.view().selected = 2;
         w.incoming(message(alice, 305, true));
-        require(w.view().rows[0].uin == alice && w.view().rows[1].uin == bob &&
-                    w.view().rows[0].value == 1 && w.view().rows[1].value == 1,
-                "unread chats retain status order among themselves");
-        w.openChat(alice, false);
+        require(w.view().rows.size() == 5 && w.view().rows[0].uin == alice &&
+                    w.view().rows[1].uin == bob && groupIndex(w, "Telegram") == 2 &&
+                    w.view().rows[3].uin == alice && w.view().rows[4].uin == bob &&
+                    w.view().rows[2].value == 2 && w.unread() == 2,
+                "unread peers retain status order in both blocks and count once each");
+        require(w.view().selected == 4, "arrival keeps focus on the group copy of Bob");
+        w.view().selected = 1;
+        w.rebuildRoster();
+        require(w.view().selected == 1, "refresh keeps focus on the global copy of Bob");
+        w.view().selected = 3;
+        w.activate(w.view().rows[3]);
+        require(w.view().kind == View::Chat && w.view().uin == alice,
+                "the group copy opens Alice's conversation");
         w.home();
-        require(w.view().rows[0].uin == bob && w.view().rows[2].uin == alice,
-                "reading one chat leaves the remaining unread chat first");
-        w.openChat(bob, false);
+        require(w.view().rows.size() == 4 && w.view().rows[0].uin == bob &&
+                    w.view().rows[2].uin == bob && w.view().rows[3].uin == alice &&
+                    w.unread() == 1,
+                "reading clears Alice's global row and restores her normal group position");
+        w.view().selected = 0;
+        w.activate(w.view().rows[0]);
+        require(w.view().kind == View::Chat && w.view().uin == bob,
+                "the global copy opens Bob's conversation");
         w.home();
-        require(w.view().rows.size() == 2 && w.view().rows[1].uin == alice,
-                "read offline chat is hidden again after opening it");
+        require(w.view().rows.size() == 2 && w.view().rows[1].uin == alice && w.unread() == 0,
+                "read offline chat disappears from both positions under the offline filter");
         w.settings_.setInt("hide_offline", 0);
         w.rebuildRoster();
         require(w.view().rows.size() == 3 && w.view().rows[1].uin == alice &&
@@ -347,23 +371,53 @@ class UiProbe {
         w.collapsed_["Z"] = true;
         w.collapsed_["Z/Nested"] = true;
         w.settings_.setInt("hide_offline", 1);
+        w.settings_.setInt("hide_empty", 1);
         w.rebuildRoster();
         w.view().selected = groupIndex(w, "Telegram");
         w.incoming(message(bob, 484, true));
-        require(w.view().rows[0].uin == bob && w.view().rows[0].value == 1 &&
-                    w.view().selected == int(groupIndex(w, "Telegram")),
-                "offline unread peer is pinned across collapsed groups without stealing focus");
+        require(w.view().rows.size() == 4 && w.view().rows[0].uin == bob &&
+                    groupIndex(w, "Telegram") == 1 && w.view().rows[2].uin == alice &&
+                    groupIndex(w, "Z") == 3 && w.view().rows[3].value == 1 &&
+                    w.collapsed_["Z"] && w.view().selected == 1,
+                "nested arrival pins the peer globally and marks its folded parent without stealing focus");
+        rosterSprite(w, w.messageIcons_, 0);
         w.incoming(message(alice, 485, true));
-        require(w.view().rows[0].uin == alice && w.view().rows[1].uin == bob,
-                "unread peers from different groups precede all group headings");
+        require(w.view().rows.size() == 5 && w.view().rows[0].uin == alice &&
+                    w.view().rows[1].uin == bob && groupIndex(w, "Telegram") == 2 &&
+                    w.view().rows[3].uin == alice && groupIndex(w, "Z") == 4,
+                "expanded group shows its unread member while folded group keeps its children hidden");
+        w.activate(w.view().rows[groupIndex(w, "Z")]);
+        require(w.view().rows.size() == 6 && groupIndex(w, "Z/Nested") == 5 &&
+                    w.view().rows[5].value == 1 && w.collapsed_["Z/Nested"],
+                "opening the parent keeps the nested subgroup folded and its count intact");
+        ContactRecord sibling = *w.contact(alice);
+        sibling.uin = 899043;
+        sibling.group = "Z/Nested";
+        w.contacts_.push_back(sibling);
+        w.activate(w.view().rows[groupIndex(w, "Z/Nested")]);
+        require(w.view().rows.size() == 8 && w.view().rows[1].uin == bob &&
+                    w.view().rows[6].uin == bob && w.view().rows[7].uin == sibling.uin,
+                "nested unread peer stays pinned globally and precedes its read sibling in its own subgroup");
         w.openChat(bob, false);
         w.home();
-        require(w.view().rows[0].uin == alice && !w.view().rows[1].uin && w.collapsed_["Z"],
-                "reading removes only that chat from the global unread rows");
+        require(w.view().rows.size() == 6 && w.view().rows[0].uin == alice &&
+                    w.view().rows[2].uin == alice && w.view().rows[5].uin == sibling.uin &&
+                    w.view().rows[groupIndex(w, "Z")].value == 0 && w.unread() == 1,
+                "reading nested offline chat clears both copies and only its group's unread count");
+        w.contacts_.pop_back();
         w.openChat(alice, false);
         w.home();
-        w.contact(bob)->group = originalGroup;
+        w.contact(bob)->group.clear();
         w.settings_.setInt("hide_offline", 0);
+        w.rebuildRoster();
+        w.incoming(message(bob, 486, true));
+        require(w.view().rows.size() == 3 && w.view().rows[0].uin == bob &&
+                    groupIndex(w, "Telegram") == 1 && w.view().rows[2].uin == alice,
+                "peer without a group has just one unread row even in grouped mode");
+        w.openChat(bob, false);
+        w.home();
+        w.settings_.set("hide_empty", hideEmpty);
+        w.contact(bob)->group = originalGroup;
         w.contact(alice)->name = "A away";
         w.contact(alice)->status = 1;
         w.contact(bob)->name = "Z online";
@@ -420,6 +474,12 @@ class UiProbe {
         rosterSorting(w, first.uin, second.uin);
         w.home();
         allChatsProbe(w);
+        ContactRecord otherGroup = first;
+        otherGroup.name = "Мария";
+        otherGroup.group = "MAX";
+        otherGroup.uin = 1000003;
+        w.contacts_.push_back(otherGroup);
+        w.collapsed_["MAX"] = false;
         w.incoming(message(second.uin, 640, true));
         Event typing(Event::Typing);
         typing.uin = first.uin;
@@ -428,7 +488,13 @@ class UiProbe {
         w.notice_ = w.ticker_ = QString::null;
         contactSprite(w, first.uin, w.messageIcons_, 4);
         contactSprite(w, second.uin, w.messageIcons_, 0);
-        w.view().selected = 0;
+        contactSprite(w, second.uin, w.messageIcons_, 0, 1);
+        require(w.view().rows.size() == 6 && w.view().rows[0].uin == second.uin &&
+                    groupIndex(w, "MAX") == 1 && w.view().rows[2].uin == otherGroup.uin &&
+                    groupIndex(w, "Telegram") == 3 && w.view().rows[4].uin == second.uin &&
+                    w.view().rows[5].uin == first.uin && w.unread() == 1,
+                "Boris appears first globally and in Telegram with the same unread message");
+        w.view().selected = 4;
         checkPaint(w, "contacts");
     }
     static void notificationPolicy(Window &w, uint32_t id) {
@@ -799,8 +865,10 @@ class UiProbe {
         require(w.unread() == 1 && w.lastAlert_ == 0,
                 "silent arrival keeps unread without burst gate");
         require(w.messageIcons_.width() == 96 && w.messageIcons_.height() == 16 &&
-                    w.view().rows[0].uin == a.uin && w.view().rows[0].value == 1,
-                "silent delivery is pinned above its collapsed group");
+                    w.view().rows.size() == 2 && w.view().rows[0].uin == a.uin &&
+                    w.view().rows[0].value == 1 && groupIndex(w, "Telegram") == 1 &&
+                    w.view().rows[1].value == 1 && w.collapsed_["Telegram"],
+                "silent delivery pins the chat and marks its collapsed group");
         rosterSprite(w, w.messageIcons_, 0);
         w.incoming(message(a.uin, 2, false));
         require(w.unread() == 2 && w.lastAlert_ != 0, "next normal arrival alerts");
@@ -827,9 +895,11 @@ class UiProbe {
                 "native id fallback preserves distinct text");
         notificationPolicy(w, a.uin);
         w.activate(w.view().rows[groupIndex(w, "Telegram")]);
-        require(w.view().rows.size() == 3 && w.view().rows[0].uin == a.uin &&
-                    w.view().rows[0].value == w.chats_[a.uin].unread,
-                "expanding a group leaves its pinned chat visible exactly once");
+        require(w.view().rows.size() == 4 && w.view().rows[0].uin == a.uin &&
+                    groupIndex(w, "Telegram") == 1 && w.view().rows[2].uin == a.uin &&
+                    w.view().rows[3].uin == b.uin && w.view().rows[0].value == w.unread() &&
+                    w.view().rows[2].value == w.chats_[a.uin].unread,
+                "expanding a group reveals its unread chat first and keeps its global shortcut");
         rosterSprite(w, w.messageIcons_, 0);
         w.openChat(a.uin);
         require(w.chats_[a.uin].unread == 0 && w.view().kind == View::Chat,

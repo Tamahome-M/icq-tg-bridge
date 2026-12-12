@@ -755,7 +755,8 @@ void Window::notify(const MessageRecord &m) {
 }
 static void appendContactRows(View &view, std::vector<size_t> &indices,
                               const std::vector<ContactRecord> &contacts,
-                              const std::map<uint32_t, ChatState> &chats, bool sortByName) {
+                              const std::map<uint32_t, ChatState> &chats, bool sortByName,
+                              bool pinnedUnread = false) {
     sortRosterContacts(indices, contacts, sortByName);
     for (size_t i = 0; i < indices.size(); ++i) {
         const ContactRecord &contact = contacts[indices[i]];
@@ -773,9 +774,13 @@ static void appendContactRows(View &view, std::vector<size_t> &indices,
         unsigned count = chat == chats.end() ? 0 : chat->second.unread;
         Row row(label, "open", contact.uin, count);
         row.rosterIndex = indices[i];
+        row.pinnedUnread = pinnedUnread;
         view.rows.push_back(row);
     }
 }
+struct RosterMembers {
+    std::vector<size_t> unread, read;
+};
 void Window::rebuildRoster() {
     if (stack_.empty() || view().kind != View::Roster)
         return;
@@ -784,7 +789,8 @@ void Window::rebuildRoster() {
     if (v.selected >= 0 && v.selected < (int)v.rows.size())
         old = v.rows[v.selected];
     v.rows.clear();
-    std::map<std::string, std::vector<size_t> > groups;
+    typedef std::map<std::string, RosterMembers> Groups;
+    Groups groups;
     std::map<std::string, unsigned> total, on, unreadCount;
     std::set<std::string> occupied;
     std::vector<size_t> unreadPeers;
@@ -797,7 +803,7 @@ void Window::rebuildRoster() {
         const ContactRecord &c = contacts_[i];
         if (c.type == 1 && grouped && !c.deleted) {
             std::string path = c.name;
-            while (groups.insert(std::make_pair(path, std::vector<size_t>())).second) {
+            while (groups.insert(std::make_pair(path, RosterMembers())).second) {
                 const size_t slash = path.rfind('/');
                 if (slash == std::string::npos)
                     break;
@@ -811,8 +817,8 @@ void Window::rebuildRoster() {
         bool unread = chat != chats_.end() && chat->second.unread;
         if (c.deleted && !showDeleted && !unread)
             continue;
-        const bool visible = !hideOffline || online(c.status);
-        const bool returningToReadPeer = old.uin == c.uin && old.value && !unread && visible;
+        const bool visible = unread || !hideOffline || online(c.status);
+        const bool returningToReadPeer = old.pinnedUnread && old.uin == c.uin && !unread && visible;
         std::string group = grouped ? c.group : "";
         std::string parent = group;
         for (;;) {
@@ -822,7 +828,7 @@ void Window::rebuildRoster() {
             ++total[parent];
             if (unread)
                 unreadCount[parent] += chat->second.unread;
-            else if (visible)
+            if (visible)
                 occupied.insert(parent);
             if (online(c.status))
                 ++on[parent];
@@ -831,20 +837,21 @@ void Window::rebuildRoster() {
                 break;
             parent = parent.substr(0, slash);
         }
-        if (unread)
+        if (unread) {
             unreadPeers.push_back(i);
-        else if (visible)
-            groups[group].push_back(i);
+            // The root has no heading; its unread contacts are already visible above.
+            if (!group.empty())
+                groups[group].unread.push_back(i);
+        } else if (visible)
+            groups[group].read.push_back(i);
     }
-    appendContactRows(v, unreadPeers, contacts_, chats_, sortByName);
+    appendContactRows(v, unreadPeers, contacts_, chats_, sortByName, true);
     // New groups, including implicit parents such as Telegram, start closed.
     // Presence/roster refreshes preserve what the user opened in this session.
-    for (std::map<std::string, std::vector<size_t> >::const_iterator g = groups.begin();
-         g != groups.end(); ++g)
+    for (Groups::const_iterator g = groups.begin(); g != groups.end(); ++g)
         if (!g->first.empty() && collapsed_.find(g->first) == collapsed_.end())
             collapsed_[g->first] = true;
-    for (std::map<std::string, std::vector<size_t> >::iterator g = groups.begin();
-         g != groups.end(); ++g) {
+    for (Groups::iterator g = groups.begin(); g != groups.end(); ++g) {
         std::string parent = g->first;
         bool hidden = false;
         while (parent.find('/') != std::string::npos) {
@@ -868,13 +875,15 @@ void Window::rebuildRoster() {
             if (collapsed_[g->first])
                 continue;
         }
-        appendContactRows(v, g->second, contacts_, chats_, sortByName);
+        appendContactRows(v, g->second.unread, contacts_, chats_, sortByName);
+        appendContactRows(v, g->second.read, contacts_, chats_, sortByName);
     }
-    // Both contacts and group headings can move when a message arrives.
+    // Keep focus on the same copy when both the pinned and group rows exist.
     for (size_t i = 0; i < v.rows.size(); ++i)
         if (v.rows[i].uin == old.uin && v.rows[i].action == old.action) {
             v.selected = i;
-            break;
+            if (v.rows[i].pinnedUnread == old.pinnedUnread)
+                break;
         }
     v.selected = std::max(0, std::min(v.selected, (int)v.rows.size() - 1));
     update();
