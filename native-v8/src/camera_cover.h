@@ -36,7 +36,7 @@ class CameraCover : public QObject {
     bool copyFrame(void *model);
     struct FrameRead;
     bool copyImage(void *image, FrameRead *read = 0);
-    bool copyPixmap(const QPixmap *image, FrameRead &read);
+    bool copyPixmap(FrameRead &read);
     unsigned char *reserveRows(int stride);
     bool drawControls(bool hasFrame);
     bool updateSurface(bool controlsChanged);

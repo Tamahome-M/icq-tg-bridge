@@ -243,6 +243,90 @@ template <class T> T symbol(void *lib, const char *name) {
 }
 typedef void (*Action)(void *);
 typedef void *(*Get)(void *);
+// The video dialog can change the display range at shutter time without
+// reallocating the 240x320 pixmaps. Leave the old pixels outside it intact.
+unsigned char *publishFrame(void *lib, void *vf, int w, int h, int marker) {
+    void *buffer = symbol<void *(*)(void *, bool)>(lib, "_ZN9CAM_UI_VF11grabBufferWEb")(vf, false);
+    assert(buffer);
+    void *image = symbol<Get>(lib, "_ZN17CAM_CORE_VFBuffer8getImageEv")(buffer);
+    unsigned char *pixels = static_cast<unsigned char *>(symbol<Get>(lib, "_ZNK9CAM_Image4dataEv")(image));
+    assert(pixels && symbol<int (*)(void *)>(lib, "_ZNK9CAM_Image7dataLenEv")(image) == h * 720);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            unsigned char *p = pixels + y * 720 + x * 3;
+            p[0] = x;
+            p[1] = y;
+            p[2] = marker;
+        }
+    symbol<Action>(lib, "_ZN9CAM_UI_VF12notifyUpdateEv")(vf);
+    return pixels;
+}
+void checkRange(const QPixmap &picture, int x0, int y0, int side, int marker, bool closed) {
+    for (int y = 0; y < 216; ++y) {
+        const unsigned char *p = picture.scanLine(52 + y) + 12 * 3;
+        for (int x = 0; x < 216; ++x, p += 3) {
+            int sx = (2 * x + 1) * side / 432, sy = (2 * y + 1) * side / 432;
+            assert(p[2] == marker);
+            assert(p[0] == x0 + (closed ? sx : side - 1 - sx));
+            assert(p[1] == y0 + (closed ? side - 1 - sy : sy));
+        }
+    }
+}
+void pixmapRangeTest(void *lib, void *vf) {
+    tmm::CameraCover cover(30);
+    assert(cover.load(lib));
+    Action begin = symbol<Action>(lib, "_ZN3CLI17BaseFeatureClient12sessionBeganEv");
+    typedef void (*Receive)(void *, int, int);
+    Receive receive = symbol<Receive>(lib, "_ZN3CLI12CameraClient10getMessageEii");
+    typedef void (*SetRange)(void *, int, int, int, int);
+    SetRange setRange = symbol<SetRange>(lib, "_ZN15CAM_UI_PixmapVF15setDisplayRangeEiiii");
+    UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+    assert(cover.open());
+    begin(cover.client_);
+    setRange(vf, 8, 12, 224, 268);
+    publishFrame(lib, vf, 224, 268, 252);
+    assert(cover.tick(model.bytes, false) && cover.waiting_);
+    receive(cover.client_, 25, 0);
+    checkRange(cover.shared_, 0, 22, 224, 252, true);
+    setRange(vf, 0, 0, 240, 200);
+    publishFrame(lib, vf, 240, 200, 253);
+    assert(cover.tick(model.bytes, true) && cover.waiting_);
+    receive(cover.client_, 25, 0);
+    checkRange(cover.shared_, 20, 0, 200, 253, true);
+    assert(cover.status().contains("240x200") && cover.status().contains("prev=224x268"));
+    UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+    cover.close();
+    assert(cover.prepareFrame() && cover.copyFrame(model.bytes));
+    checkRange(cover.frame_, 20, 0, 200, 253, false);
+    setRange(vf, 48, 72, 144, 176);
+    publishFrame(lib, vf, 144, 176, 254);
+    assert(cover.copyFrame(model.bytes));
+    checkRange(cover.frame_, 0, 16, 144, 254, false);
+    // A shifted range can legitimately touch the last scanline. Reject a
+    // range crossing either edge and release its read lock on each failure.
+    setRange(vf, 96, 144, 144, 176);
+    publishFrame(lib, vf, 144, 176, 255);
+    assert(cover.copyFrame(model.bytes));
+    checkRange(cover.frame_, 0, 16, 144, 255, false);
+    symbol<Action>(lib, "_ZN9CAM_UI_VF11grabBufferREv")(vf);
+    unsigned char *slot = static_cast<unsigned char *>(symbol<Get>(lib, "_ZN9CAM_UI_VF9getImageREv")(vf));
+    symbol<Action>(lib, "_ZN9CAM_UI_VF14releaseBufferREv")(vf);
+    // This test is the only producer. Simulate inconsistent CAM_Image fields.
+    const int edits[][2] = {
+        {0x54, 3}, {0x54, 720}, // one pixel past the right edge, one row past the bottom
+        {0x54, -1}, {0x44, -4}, // unaligned origin, inconsistent pitch
+        {0x58, -(720 - 144 * 3) - 1} // one byte short of the last active pixel
+    };
+    for (unsigned i = 0; i < sizeof(edits) / sizeof(edits[0]); ++i) {
+        unsigned original;
+        memcpy(&original, slot + edits[i][0], 4);
+        unsigned changed = original + edits[i][1];
+        memcpy(slot + edits[i][0], &changed, 4);
+        assert(!cover.copyFrame(model.bytes));
+        memcpy(slot + edits[i][0], &original, 4);
+    }
+    assert(cover.copyFrame(model.bytes));
+}
 void saveSurface(QPixmap &output, const char *path) {
     FILE *file = fopen(path, "wb");
     assert(file);
@@ -420,19 +504,7 @@ void coverTest(void *lib, void **modelTable) {
     assert(fb != MAP_FAILED);
     memset(fb, 0x77, prefix + frameBytes + 1);
     for (int i = 0; i < 3; ++i) {
-        void *buffer = symbol<void *(*)(void *, bool)>(lib, "_ZN9CAM_UI_VF11grabBufferWEb")(vf, false);
-        assert(buffer);
-        void *image = symbol<Get>(lib, "_ZN17CAM_CORE_VFBuffer8getImageEv")(buffer);
-        unsigned char *pixels = static_cast<unsigned char *>(symbol<Get>(lib, "_ZNK9CAM_Image4dataEv")(image));
-        assert(pixels && symbol<int (*)(void *)>(lib, "_ZNK9CAM_Image7dataLenEv")(image) == 240 * 320 * 3);
-        for (int y = 0; y < 320; ++y)
-            for (int x = 0; x < 240; ++x) {
-                unsigned char *p = pixels + (240 * y + x) * 3;
-                p[0] = x;
-                p[1] = y;
-                p[2] = 252 + i;
-            }
-        symbol<Action>(lib, "_ZN9CAM_UI_VF12notifyUpdateEv")(vf);
+        unsigned char *pixels = publishFrame(lib, vf, 240, 320, 252 + i);
         assert(ui.pollCover() && cover.waiting_);
         receive(cover.client_, 25, 0);
         assert(cover.shown_ && !cover.waiting_);
@@ -637,6 +709,7 @@ void coverTest(void *lib, void **modelTable) {
     other.lastAck_ = -5100;
     assert(!other.tick(0, false) && other.failure() == QString::fromUtf8("Нет кадра камеры"));
     other.close();
+    pixmapRangeTest(lib, vf);
     symbol<Action>(lib, "_ZN15CAM_UI_PixmapVFD1Ev")(vf);
     memset(model.bytes + 0x1ac, 0, 4);
     memset(model.bytes + 0x204, 0, 4);

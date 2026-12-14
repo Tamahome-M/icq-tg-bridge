@@ -432,21 +432,46 @@ unsigned char *CameraCover::reserveRows(int stride) {
         return 0;
     return reinterpret_cast<unsigned char *>(rows_.data());
 }
-bool CameraCover::copyPixmap(const QPixmap *source, FrameRead &read) {
+bool CameraCover::copyPixmap(FrameRead &read) {
+    // PixmapVF keeps a full LCD pixmap. setDisplayRange changes the
+    // CAM_Image origin and size in that pixmap, including at record start.
+    // Fetch both from the same locked slot and exclude stale border pixels.
+    const QPixmap *source = api_->pixmap(read.vf);
+    const void *image = api_->image(read.vf);
     if (!source || !dimensions(source->width(), source->height()) ||
-        source->depth() != frame_.depth() ||
-        source->bytesPerLine() < source->width() * frame_.depth() / 8)
+        source->depth() != frame_.depth() || !image || !field<unsigned char>(image, 12))
         return false;
-    const Crop crop(source->width(), source->height(), active());
-    const int bytes = frame_.depth() / 8, stride = source->width() * bytes;
-    unsigned char *rows = reserveRows(stride);
+    width_ = field<int>(image, 0x28);
+    height_ = field<int>(image, 0x2c);
+    format_ = field<int>(image, 0x30);
+    const int bytes = frame_.depth() / 8, pitch = source->bytesPerLine();
+    if (!dimensions(width_, height_) || width_ > source->width() || height_ > source->height() ||
+        (bytes == 3 ? (format_ != 0x6b && format_ != 0x6c) : format_ != 0x66) ||
+        pitch < source->width() * bytes || pitch > 2048 || field<int>(image, 0x44) != pitch)
+        return false;
+    const unsigned char *base = source->scanLine(0);
+    const unsigned char *data = field<const unsigned char *>(image, 0x54);
+    const int rowBytes = width_ * bytes;
+    const unsigned long start = reinterpret_cast<unsigned long>(base);
+    const unsigned long origin = reinterpret_cast<unsigned long>(data);
+    if (!base || !data || origin < start)
+        return false;
+    const unsigned long offset = origin - start, columnBytes = offset % pitch;
+    // dataLen includes a full pitch for the last row even if x is nonzero.
+    // Validate the actual last pixel against both the range and its backing.
+    if (offset / pitch > unsigned(source->height() - height_) || columnBytes % bytes ||
+        columnBytes > unsigned(source->width() * bytes - rowBytes) ||
+        field<int>(image, 0x58) < (height_ - 1) * pitch + rowBytes)
+        return false;
+    const Crop crop(width_, height_, active());
+    unsigned char *rows = reserveRows(rowBytes);
     if (!rows)
         return false;
     for (int y = 0; y < Side; ++y)
-        std::memcpy(rows + y * stride, source->scanLine(crop.y[y]), stride);
+        std::memcpy(rows + y * rowBytes, data + crop.y[y] * pitch, rowBytes);
     read.unlock();
     for (int y = 0; y < Side; ++y) {
-        const unsigned char *row = rows + y * stride;
+        const unsigned char *row = rows + y * rowBytes;
         unsigned char *out = frame_.scanLine(Top + y) + Left * bytes;
         for (int x = 0; x < Side; ++x) {
             const unsigned char *pixel = row + bytes * crop.x[x];
@@ -592,16 +617,7 @@ bool CameraCover::copyFrame(void *model) {
         !field<void *>(reinterpret_cast<void *>(begin), index * 4))
         return false;
     FrameRead read(api_, vf);
-    bool ok;
-    if (pixmap) {
-        QPixmap *image = api_->pixmap(vf);
-        if (image) {
-            width_ = image->width();
-            height_ = image->height();
-        }
-        ok = copyPixmap(image, read);
-    } else
-        ok = copyImage(api_->image(vf), &read);
+    bool ok = pixmap ? copyPixmap(read) : copyImage(api_->image(vf), &read);
     if (!ok)
         source_ = pixmap ? "bad-pixmap" : "bad-image";
     return ok;
