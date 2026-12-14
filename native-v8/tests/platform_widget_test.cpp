@@ -36,27 +36,31 @@ static void checkCard(tmm::ExternalDisplay &display, const QString &expected) {
     Q_INT8 buttons;
     Q_INT32 id;
     in >> title >> text >> buttons >> id >> left >> right >> image;
-    assert(title == "Chat" && text == expected && !buttons && image == "msg_pop");
+    assert(title == "TeleMotoMax" && text == expected && !buttons && id == 18 && image == "im_icq_cli4");
+    // SAedition openwindow builds the label under the icon from InfoData + 8.
+    assert(*reinterpret_cast<const QString *>(static_cast<char *>(info) + 8) == expected);
 }
 static void checkNotification() {
     tmm::ExternalDisplay display;
-    assert(display.showText("Chat", "1", 10));
-    assert(display.showText("Chat", "2", 10));
+    const QString first = QString::fromUtf8("Мария\n2 новых сообщения");
+    const QString latest = QString::fromUtf8("Иван\nСемья\n4 новых сообщения");
+    assert(display.showText("TeleMotoMax", "1", 10));
+    assert(display.showText("TeleMotoMax", first, 10));
     display.sessionReady();
-    checkCard(display, "2");
+    checkCard(display, first);
     assert(!display.refresh_.isActive());
-    assert(display.showText("Chat", "3", 10));
-    assert(display.showText("Chat", "4", 10));
+    assert(display.showText("TeleMotoMax", "3", 10));
+    assert(display.showText("TeleMotoMax", latest, 10));
     assert(display.refresh_.isActive());
-    checkCard(display, "2");
+    checkCard(display, first);
     display.refresh_.stop();
     display.publish();
-    checkCard(display, "4");
-    assert(display.showText("Chat", "5", 10));
+    checkCard(display, latest);
+    assert(display.showText("TeleMotoMax", "5", 10));
     display.clear();
     assert(!display.client_ && !display.refresh_.isActive() && !display.lifetime_.isActive());
     assert(display.title_.isEmpty() && display.text_.isEmpty());
-    fprintf(stderr, "OUTER PASS: native envelope, latest count, session cleanup\n");
+    fprintf(stderr, "OUTER PASS: native ICQ flower, latest count, session cleanup\n");
 }
 int main(int argc, char **argv) {
     if (!getenv("V8_QWS_LOCAL_ONLY"))
@@ -66,7 +70,9 @@ int main(int argc, char **argv) {
     UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
     UTIL_SetKeypadLockStatus(false);
     RES_ICON_Reader reader;
-    assert(!reader.getIcon("msg_pop", true).isNull());
+    // A missing resource returns a non-null 32x32 warning icon on SAedition.
+    const QPixmap flower = reader.getIcon("im_icq_cli4", true);
+    assert(flower.width() == 40 && flower.height() == 20);
     checkNotification();
     QWidget window;
     window.resize(240, 320);

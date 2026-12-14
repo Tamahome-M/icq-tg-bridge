@@ -22,6 +22,12 @@ template <class T> T fn(void *value) {
 bool named(QObject *object, const char *name) {
     return object && std::strcmp(object->className(), name) == 0;
 }
+void *cachedViewfinder(const void *model) {
+    void *finder = 0;
+    if (model)
+        std::memcpy(&finder, static_cast<const char *>(model) + 0x1ac, sizeof(finder));
+    return finder;
+}
 bool isRecording(void *model) {
     int state = 0;
     if (model)
@@ -144,7 +150,17 @@ bool CameraUiV8::setVideoSize(void *library, bool compact) {
     return true;
 }
 bool CameraUiV8::enableCover(void *library, int seconds) {
-    if (!valid_ || !dialog_ || !video_ || cover_)
+    if (!valid_ || !dialog_ || !video_ || cover_ || !library || dialog_->isVisible())
+        return false;
+    // SAedition's GlobalModel chooses OverlayVF or PixmapVF once, at the
+    // first request for a viewfinder. Never change its type underneath it.
+    void *check = dlsym(library, "_ZN14CAM_UI_Manager12checkOverlayEv");
+    void *model = cameraModel();
+    if (!check || !model || reinterpret_cast<unsigned long>(check) -
+            reinterpret_cast<unsigned long>(model_) != 0x42e52e30UL - 0x42e532a8UL)
+        return false;
+    unsigned char *manager = reinterpret_cast<unsigned char *>(static_cast<QDialog *>(dialog_)) + 208;
+    if (cachedViewfinder(model) || manager[53] > 1)
         return false;
     CameraCover *cover = new CameraCover(seconds);
     // This exact dialog's stock slot pauses the recorder on close. Platform
@@ -154,6 +170,11 @@ bool CameraUiV8::enableCover(void *library, int seconds) {
         delete cover;
         return false;
     }
+    // checkOverlay sets this byte in this dialog's embedded CAM_UI_Manager.
+    // Select the stock memory-backed preview before exec(). The hardware
+    // preview flips the inner LCD independently of Qt paints. Keep the choice
+    // through native teardown, which also checks it when disconnecting the VF.
+    manager[53] = 0;
     redirectedFlip_ = true;
     cover_ = cover;
     return true;
@@ -295,8 +316,14 @@ void CameraUiV8::timerEvent(QTimerEvent *event) {
         done_(static_cast<QDialog *>(dialog_));
 }
 bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
-    if (!valid_ || !dialog_ || sendingKey_ || finishing_)
+    if (!valid_ || !dialog_ || finishing_)
         return false;
+    // PixmapVF publishes the buffer first. Its event 1000 only emits
+    // updateVF(), which would queue a Paint for every frame on the inside.
+    // The outer LCD reads the published buffer independently on its timer.
+    if (cover_ && cover_->outerOnly() && !pendingInsert_ && event->type() == QEvent::User &&
+        named(object, "CAM_UI_PixmapVF"))
+        return object == cachedViewfinder(cameraModel());
     // Replace only this video dialog's live VF, leaving the control widgets,
     // confirmation screen, and all other cameras alone.
     if (cover_ && !pendingInsert_ && event->type() == QEvent::Paint &&
@@ -307,10 +334,14 @@ bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
             QPainter p(finder);
             p.fillRect(finder->rect(), Qt::black);
             p.setPen(Qt::white);
-            p.drawText(finder->rect(), Qt::AlignCenter, uiText("Внешний экран"));
+            const int inset = finder->width() / 6;
+            p.drawText(inset, 0, finder->width() - 2 * inset, finder->height(),
+                       Qt::AlignCenter | Qt::WordBreak, uiText("Используйте внешний экран"));
             return true;
         }
     }
+    if (sendingKey_)
+        return false;
     if (event->type() == QEvent::Show && resultView(object, video_)) {
         // showFrame may publish its current-frame pointer after Show. Resolve
         // ownership in the queued callback, once the native transition ends.

@@ -91,13 +91,13 @@ void ExternalDisplay::publish() {
     if (!client_ || !ready_)
         return;
     // SAedition openwindow resolves the final string through RES_ICON_Reader.
-    // msg_pop is the themed envelope. The card has no SMS actions.
+    // Use the stock ICQ flower for the outer display, with no SMS actions.
     unsigned long data[10];
     std::memset(data, 0, sizeof(data));
     QString empty("");
     fn<DataConstruct>(
         dlsym(library_, "_ZN3CLI8InfoDataC1ERK7QStringS3_hS3_S3_S3_NS_15CLI_INFO_DLG_IDE"))(
-        data, title_, text_, 0, empty, empty, QString("msg_pop"), 18);
+        data, title_, text_, 0, empty, empty, QString("im_icq_cli4"), 18);
     bool accepted = fn<DisplayInfo>(
         dlsym(library_, "_ZN3CLI10InfoClient11displayInfoERKNS_8InfoDataE"))(client_, data);
     fn<Destroy>(dlsym(library_, "_ZN3CLI8InfoDataD1Ev"))(data);

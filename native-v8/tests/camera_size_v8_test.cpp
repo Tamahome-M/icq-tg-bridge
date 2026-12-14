@@ -3,6 +3,8 @@
 #include "zapplication_v8.h"
 #include "capture_media.h"
 #include <qdialog.h>
+#include <qpixmap.h>
+#include <new>
 #include <qdatetime.h>
 #include <qguardedptr.h>
 #define private public
@@ -59,6 +61,51 @@ class Finder : public QWidget {
         assert(start(model) == 1);
     }
 };
+
+// A separate top-level view keeps the real camera service dialog hidden.
+// Do not invoke its showEvent, which would start the physical camera.
+class VideoView : public QWidget {
+  public:
+    explicit VideoView(QWidget *parent) : QWidget(parent, 0, Qt::WType_TopLevel) {}
+    const char *className() const { return "CAM_UI_VideoViewfinderView"; }
+};
+static void testInnerDisplay(QDialog *dialog, void *lib, void *create, void *preview) {
+    VideoView view(dialog);
+    view.resize(240, 320);
+    typedef void (*WidgetCtor)(void *, QWidget *, void *);
+    QWidget *finder = static_cast<QWidget *>(::operator new(252));
+    as<WidgetCtor>(static_cast<char *>(create) + (0x42e55c4c - 0x42e52c18))(finder, &view, preview);
+    assert(!strcmp(finder->className(), "CAM_UI_VFWidget"));
+    finder->setGeometry(0, 0, 240, 320);
+    view.show();
+    finder->show();
+    qApp->processEvents();
+    assert(finder->isVisible() && !dialog->isVisible());
+    const QPixmap notice = QPixmap::grabWidget(finder);
+    assert(notice.width() == 240 && notice.height() == 320 && notice.depth() == 24);
+    int light = 0;
+    for (int y = 0; y < 320; ++y)
+        for (int x = 0; x < 240; ++x)
+            light += notice.scanLine(y)[x * 3] != 0;
+    fprintf(stderr, "PREVIEW label pixels=%d\n", light);
+    assert(light > 100 && light < 10000);
+    typedef void *(*Get)(void *);
+    typedef void (*Publish)(void *);
+    for (int i = 0; i < 3; ++i) {
+        void *slot = as<void *(*)(void *, bool)>(dlsym(lib, "_ZN9CAM_UI_VF11grabBufferWEb"))(preview, false);
+        assert(slot);
+        void *image = as<Get>(dlsym(lib, "_ZN17CAM_CORE_VFBuffer8getImageEv"))(slot);
+        void *pixels = as<Get>(dlsym(lib, "_ZNK9CAM_Image4dataEv"))(image);
+        assert(pixels && as<int (*)(void *)>(dlsym(lib, "_ZNK9CAM_Image7dataLenEv"))(image) == 240 * 320 * 3);
+        memset(pixels, 60 * (i + 1), 240 * 320 * 3);
+        as<Publish>(dlsym(lib, "_ZN9CAM_UI_VF12notifyUpdateEv"))(preview);
+        qApp->processEvents();
+        const QPixmap current = QPixmap::grabWidget(finder);
+        for (int y = 0; y < 320; ++y)
+            assert(!memcmp(current.scanLine(y), notice.scanLine(y), 720));
+    }
+    delete finder;
+}
 
 static void recordBars(void *lib, void *recorder, int w, int h, int degrees) {
     typedef void (*Construct)(void *, int);
@@ -129,6 +176,24 @@ int main(int argc, char **argv) {
     const int original = field<int>(model, 0xc8);
     const int idle = field<int>(model, 0x234);
     assert(!ui.recording());
+    char *manager = reinterpret_cast<char *>(dialog) + 208;
+    assert(ui.setVideoSize(lib, false));
+    assert(!field<void *>(model, 0x1ac));
+    assert(manager == as<void *(*)()>(dlsym(lib, "camManager"))());
+    // Start with the hardware path enabled as on the phone. Use the real
+    // firmware viewfinder factory after the same setup as before exec().
+    manager[53] = 1;
+    assert(ui.enableCover(lib, 30));
+    assert(manager[53] == 0);
+    typedef void *(*Viewfinder)(void *);
+    Viewfinder vf = as<Viewfinder>(static_cast<char *>(create) - (0x42e52c18 - 0x42e112b0));
+    void *preview = vf(model);
+    assert(preview && field<void *>(model, 0x1ac) == preview);
+    void **pixmap = static_cast<void **>(dlsym(lib, "_ZTV15CAM_UI_PixmapVF"));
+    assert(pixmap && field<void **>(preview, 0) == pixmap + 2);
+    assert(field<void *>(preview, 120) == preview && field<int>(preview, 124) == QEvent::User);
+    testInnerDisplay(dialog, lib, create, preview);
+    fprintf(stderr, "PREVIEW PASS: firmware created %s\n", static_cast<QObject *>(preview)->className());
     void *methods[15] = {0};
     methods[2] = as<void *>(&Controller::start);
     methods[12] = as<void *>(&Controller::setSize);

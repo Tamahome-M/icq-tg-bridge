@@ -18,7 +18,8 @@ class CameraCover : public QObject {
     bool open();
     void close();
     bool active() const;
-    bool outerOnly() const { return !panelFailed_ && (active() || sentFrame_); }
+    // Keep the inner notice stable across startup, flips and missing frames.
+    bool outerOnly() const { return active() || !panelFailed_; }
     bool tick(void *model, bool recording);
     QString status() const;
     QString failure() const;
@@ -33,7 +34,6 @@ class CameraCover : public QObject {
     bool createSurface();
     bool prepareFrame();
     bool copyFrame(void *model);
-    void syncOverlay(void *model);
     struct FrameRead;
     bool copyImage(void *image, FrameRead *read = 0);
     bool copyPixmap(const QPixmap *image, FrameRead &read);
@@ -53,8 +53,6 @@ class CameraCover : public QObject {
     bool recording_, pending_, stopping_, starting_;
     bool panelFailed_, sentFrame_, configured_;
     bool checkedIndicators_, indicators_;
-    void *hiddenOverlay_;
-    bool doubleBuffered_;
     const char *source_, *cliState_, *failure_;
     int width_, height_, format_, previewWidth_, previewHeight_;
     int limit_, lastPress_, lastSend_, lastAck_;

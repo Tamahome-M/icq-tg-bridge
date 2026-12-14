@@ -7,6 +7,7 @@ void setUiLanguage(const std::string &language) {
 }
 static const char *translations[][2] = {
     {"Внешний экран", "Outer display"},
+    {"Используйте внешний экран", "Use the outer display"},
     {"Размер кружка", "Video note size"},
     {"Кружок", "Video note"},
     {"Отправить кружок?", "Send video note?"},

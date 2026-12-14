@@ -565,28 +565,46 @@ class UiProbe {
         const unsigned savedCount = w.chats_[id].unread;
         w.settings_.remove("external_preview");
         w.chats_[id].unread = 1;
+        const QString chat = w.name(id);
+        const QString count = QString::fromUtf8("1 новое сообщение");
+        MessageRecord direct = m;
+        direct.senderName.clear();
+        direct.text = "Private message";
+        w.notify(direct);
+        require(!chat.isEmpty() && coverBody == chat + "\n" + count,
+                "envelope body includes direct contact even without a sender field or visible title");
+        direct.senderName = chat.utf8().data();
+        w.notify(direct);
+        require(coverBody == chat + "\n" + count, "direct contact is shown only once");
+        direct.uin = 9876543;
+        direct.senderName = "  Мария  ";
+        w.chats_[direct.uin].unread = 1;
+        w.notify(direct);
+        require(coverBody == QString::fromUtf8("Мария\n1 новое сообщение"),
+                "a supplied sender replaces the unresolved numeric ID");
+        w.chats_.erase(direct.uin);
+        const QString names = "Anna\n" + chat + "\n";
         MessageRecord group = m;
         group.senderName = "Anna";
         group.text = "  Hello\n  from   V8  ";
         w.notify(group);
-        require(coverTitle == w.name(id) &&
-                    coverBody == QString::fromUtf8("1 новое сообщение\nAnna"),
+        require(coverTitle == "TeleMotoMax" && coverBody == names + count,
                 "default outer card shows chat, count and author without message text");
         w.chats_[id].unread = 22;
         w.notify(group);
-        require(coverBody == QString::fromUtf8("22 новых сообщения\nAnna") &&
+        require(coverBody == names + QString::fromUtf8("22 новых сообщения") &&
                     notifications.size() == before + 3,
                 "burst refreshes per-chat count without extra sound");
         w.settings_.set("external_preview", "1");
         w.chats_[id].unread = 11;
         w.notify(group);
-        require(coverBody == QString::fromUtf8("11 новых сообщений\nAnna\nHello from V8"),
+        require(coverBody == names + QString::fromUtf8("11 новых сообщений\nHello from V8"),
                 "text mode normalizes newlines and handles 11");
         setUiLanguage("en");
         w.chats_[id].unread = 21;
         group.text = std::string(80, 'x');
         w.notify(group);
-        require(coverBody == QString("21 new messages\nAnna\n") +
+        require(coverBody == names + "21 new messages\n" +
                                  QString::fromLatin1(std::string(61, 'x').c_str()) + "...",
                 "long preview fits and English plural differs from Russian");
         setUiLanguage("ru");
@@ -602,6 +620,28 @@ class UiProbe {
                     !coverBody.contains("[") && coverBody == QString::number(w.unread()) +
                                                            QString::fromUtf8(" новых сообщений"),
                 "PIN lock permits only the aggregate unread count");
+        const std::string pin = settingValue(w.settings_, "lock_pin");
+        w.settings_.set("lock_pin", "");
+        w.notify(group);
+        require(coverBody == names + QString::fromUtf8("11 новых сообщений"),
+                "keypad lock without PIN keeps names but hides attachments");
+        group.kind = 0;
+        group.text = "Private text";
+        w.notify(group);
+        require(coverBody == names + QString::fromUtf8("11 новых сообщений"),
+                "keypad lock suppresses text even with text previews enabled");
+        w.settings_.set("external_preview", "2");
+        direct.uin = id;
+        direct.senderName.clear();
+        w.notify(direct);
+        require(coverBody == chat + QString::fromUtf8("\n11 новых сообщений"),
+                "default name and count remain after auto-lock without a PIN");
+        w.settings_.set("external_preview", "0");
+        w.notify(group);
+        require(!coverBody.contains(chat) && !coverBody.contains("Anna") &&
+                    !coverBody.contains("Private"),
+                "count-only stays private on keypad lock without a PIN");
+        w.settings_.set("lock_pin", pin);
         w.locked_ = false;
         const int published = coverCalls;
         w.settings_.set("external_preview", "3");

@@ -48,16 +48,12 @@ struct CameraCover::Api {
     QPixmap *(*pixmap)(void *);
     void *(*image)(void *);
     void **pixmapTable, **overlayTable;
-    void **screen;
-    void (*enable)(void *);
-    void (*disable)(void *);
-    void (*enableDoubleBuffer)(void *);
 };
 CameraCover::CameraCover(int seconds)
     : QObject(0), api_(0), client_(0), constructed_(false), created_(false), ready_(false),
       waiting_(false), shown_(false), lost_(false), recording_(false), pending_(false),
       stopping_(false), starting_(false), panelFailed_(false), sentFrame_(false), configured_(false),
-      checkedIndicators_(false), indicators_(false), hiddenOverlay_(0), doubleBuffered_(false),
+      checkedIndicators_(false), indicators_(false),
       source_("-"), cliState_("-"), failure_(0), width_(0), height_(0), format_(0),
       previewWidth_(0), previewHeight_(0),
       limit_(seconds), lastPress_(0), lastSend_(0), lastAck_(0),
@@ -97,13 +93,6 @@ bool CameraCover::load(void *lib) {
             0x42ab4ea0UL - 0x42ac0c80UL ||
         reinterpret_cast<unsigned long>(a.init) - reinterpret_cast<unsigned long>(a.create) !=
             0x414d14d8UL - 0x414d17f4UL)
-        return false;
-    // OverlayVF flips the layer embedded at qt_screen + 4 on this Qt build.
-    // PixmapVF has a regular paint widget and needs no LCD operations.
-    if (!resolve(RTLD_DEFAULT, "qt_screen", a.screen) ||
-        !resolve(RTLD_DEFAULT, "_ZN9QLCDLayer6enableEv", a.enable) ||
-        !resolve(RTLD_DEFAULT, "_ZN9QLCDLayer7disableEv", a.disable) ||
-        !resolve(RTLD_DEFAULT, "_ZN9QLCDLayer18enableDoubleBufferEv", a.enableDoubleBuffer))
         return false;
     api_ = new Api(a);
     return true;
@@ -301,8 +290,10 @@ bool CameraCover::tick(void *model, bool recording) {
         if (!api_ || panelFailed_ || (!panelTime_.isNull() && panelTime_.elapsed() < 180))
             return true;
         panelTime_.start();
-        if (!prepareFrame())
+        if (!prepareFrame()) {
+            panelFailed_ = true;
             return true;
+        }
     }
     const bool closed = active();
     int now = closed ? session_.elapsed() : 0;
@@ -351,7 +342,6 @@ bool CameraCover::tick(void *model, bool recording) {
         if (copied || controlsChanged)
             panelFailed_ = !panel_.present(frame_, controlsChanged);
         sentFrame_ = copied;
-        syncOverlay(model);
         return true;
     }
     if (shown_ && !checkedIndicators_) {
@@ -571,30 +561,6 @@ bool CameraCover::copyImage(void *image, FrameRead *read) {
         }
     }
     return true;
-}
-void CameraCover::syncOverlay(void *model) {
-    // Only the open-lid path needs to hide a hardware overlay. Use the same
-    // visibility calls as the stock flip handler, without pausing the encoder.
-    void *vf = model ? field<void *>(model, 0x204) : 0;
-    if (!vf || vf != field<void *>(model, 0x1ac) || (reinterpret_cast<unsigned long>(vf) & 3) ||
-        field<void **>(vf, 0) != api_->overlayTable + 2 || !*api_->screen)
-        return;
-    char *layer = static_cast<char *>(*api_->screen) + 4;
-    // SAedition QLCDLayer hardware mode, control fd, enabled and double-buffer flags.
-    if (layer[12] != 1 || field<int>(layer, 4) < 0)
-        return;
-    if (outerOnly() && layer[13] == 1) {
-        doubleBuffered_ = layer[14] != 0;
-        api_->disable(layer);
-        hiddenOverlay_ = vf;
-    } else if (!outerOnly() && hiddenOverlay_ == vf) {
-        if (!layer[13]) {
-            api_->enable(layer);
-            if (doubleBuffered_)
-                api_->enableDoubleBuffer(layer);
-        }
-        hiddenOverlay_ = 0;
-    }
 }
 bool CameraCover::copyFrame(void *model) {
     // Only read the active previewer that the camera manager passed to

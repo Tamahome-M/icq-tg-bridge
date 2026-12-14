@@ -768,26 +768,30 @@ void Window::notify(const MessageRecord &m) {
     if (closed_ && !capture_.coverActive()) {
         const std::string mode = settingValue(settings_, "external_preview");
         if (mode != "3") {
-            const bool named = !locked_ && (mode == "1" || mode == "2");
-            QString title = "TeleMotoMax";
+            // The keypad auto-lock also runs with no PIN. Keep names then,
+            // but never show a message or attachment preview while locked.
+            const bool named = (mode == "1" || mode == "2") &&
+                               (!locked_ || settingValue(settings_, "lock_pin").empty());
             QString body = coverCount(named ? chats_[m.uin].unread : unread());
             if (named) {
+                // The V8 envelope layout displays InfoData's body. Its title
+                // can be invisible, especially for a one-to-one conversation.
                 QString chat = name(m.uin).simplifyWhiteSpace();
                 const QString sender = u(m.senderName).simplifyWhiteSpace();
                 if ((chat.isEmpty() || chat == QString::number(m.uin)) && !sender.isEmpty())
                     chat = sender;
                 if (!chat.isEmpty())
-                    title = coverLine(chat, 22);
+                    body = coverLine(chat, 22) + "\n" + body;
                 if (!sender.isEmpty() && sender != chat)
-                    body += "\n" + coverLine(sender, 22);
-                if (mode == "1") {
+                    body = coverLine(sender, 22) + "\n" + body;
+                if (!locked_ && mode == "1") {
                     // Attachment text can include a private bridge link.
                     const QString text = m.kind ? attachmentLabel(m) : coverLine(u(m.text), 64);
                     if (!text.isEmpty())
                         body += "\n" + text;
                 }
             }
-            platform_.externalText(title, body);
+            platform_.externalText("TeleMotoMax", body);
         }
     }
     unsigned long ms = now();

@@ -36,29 +36,8 @@ static bool swapped, badSize, refuseUpdate;
 // Let the firmware build both real OverlayVF buffer layouts. Only its LCD
 // device is substituted, and these exports are confined to this test ELF.
 static unsigned char lcd[2][frameBytes];
-static int rgbLayer, layerSaved[5];
-static int *activeLayer;
-static int hiddenLayers, restoredLayers;
-extern "C" void _ZN9QLCDLayer7disableEv(char *layer) {
-    assert(layer == reinterpret_cast<char *>(activeLayer) && layer[13] && layer[14]);
-    layer[13] = layer[14] = 0;
-    ++hiddenLayers;
-}
-extern "C" void _ZN9QLCDLayer6enableEv(char *layer) {
-    assert(layer == reinterpret_cast<char *>(activeLayer) && !layer[13]);
-    layer[13] = 1;
-    ++restoredLayers;
-}
-extern "C" void _ZN9QLCDLayer18enableDoubleBufferEv(char *layer) {
-    assert(layer == reinterpret_cast<char *>(activeLayer) && layer[13]);
-    layer[14] = 1;
-}
+static int rgbLayer, layerSaved[3];
 extern "C" int _ZN9QLCDLayer4openEv(int *layer) {
-    activeLayer = layer;
-    layerSaved[3] = layer[1];
-    layerSaved[4] = layer[3];
-    layer[1] = backing;
-    layer[3] = 0x010101;
     layerSaved[0] = layer[7];
     layerSaved[1] = layer[8];
     layerSaved[2] = layer[11];
@@ -72,9 +51,6 @@ extern "C" unsigned char *_ZN9QLCDLayer4backEv(void *) { return lcd[1]; }
 extern "C" void _ZN9QLCDLayer4flipEv(void *) {}
 extern "C" void _ZN9QLCDLayer11resetRegionEiiii(void *, int, int, int, int) {}
 extern "C" void _ZN9QLCDLayer5closeEv(int *layer) {
-    activeLayer = 0;
-    layer[1] = layerSaved[3];
-    layer[3] = layerSaved[4];
     layer[7] = layerSaved[0];
     layer[8] = layerSaved[1];
     layer[11] = layerSaved[2];
@@ -302,15 +278,6 @@ void openLidTest(void *lib, tmm::CameraUiV8 &ui, QDialog &dialog) {
         fprintf(stderr, "OPEN LID %s\n", ui.coverStatus().utf8().data());
         assert(ui.coverStatus().contains(rgbLayer ? "overlay 6a 224x268" : "overlay ce 224x268"));
         assert(ui.coverStatus().contains("fb2=ok") && updates == 1);
-        assert(ui.cover_->outerOnly() && activeLayer && activeLayer[3] == 1);
-        assert(hiddenLayers == rgbLayer + 1);
-        ui.cover_->syncOverlay(model.bytes);
-        assert(hiddenLayers == rgbLayer + 1); // One disable per enabled overlay.
-        if (!rgbLayer) {
-            ui.cover_->panelFailed_ = true;
-            ui.cover_->syncOverlay(model.bytes);
-            assert(!ui.cover_->outerOnly() && restoredLayers == 1 && activeLayer[3] == 0x010101);
-        }
         assert(ui.cover_->frame_.scanLine(52)[12 * 3] == 255);
         if (rgbLayer)
             saveSurface(ui.cover_->frame_, "/state/open.rgba6666");
@@ -366,6 +333,13 @@ void coverTest(void *lib, void **modelTable) {
     ui.cover_ = new tmm::CameraCover(30);
     tmm::CameraCover &cover = *ui.cover_;
     assert(cover.load(lib));
+    // No live paint while waiting for the first frame or forwarding the shutter.
+    assert(cover.outerOnly() && !cover.sentFrame_);
+    QApplication::sendEvent(&finder, &paint);
+    ui.sendingKey_ = true;
+    QApplication::sendEvent(&finder, &paint);
+    ui.sendingKey_ = false;
+    assert(finder.paints == 1);
     openLidTest(lib, ui, dialog);
     Action begin = symbol<Action>(lib, "_ZN3CLI17BaseFeatureClient12sessionBeganEv");
     typedef void (*Receive)(void *, int, int);
@@ -390,10 +364,18 @@ void coverTest(void *lib, void **modelTable) {
     assert(!cover.takeShutter()); // No recording before the first visible frame.
     unsigned long vf[32] = {0}, reader[9] = {0};
     symbol<void (*)(void *, QObject *, QObject *, int, int, int, int)>(
-        lib, "_ZN15CAM_UI_PixmapVFC1EP7QObjectS1_iiii")(vf, 0, &dialog, 1000, 240, 320, -1);
+        lib, "_ZN15CAM_UI_PixmapVFC1EP7QObjectS1_iiii")(vf, 0, 0, 1000, 240, 320, -1);
     void *ptr = vf;
     memcpy(model.bytes + 0x1ac, &ptr, 4);
     memcpy(model.bytes + 0x204, &ptr, 4);
+    // Watch the real PixmapVF signal that normally schedules inner screen paints.
+    QObject *producer = reinterpret_cast<QObject *>(vf);
+    QWidget watch(&view);
+    assert(QObject::connect(producer, SIGNAL(updateVF()), &watch, SLOT(hide())));
+    watch.show();
+    QCustomEvent frameReady(QEvent::User);
+    QApplication::sendEvent(producer, &frameReady);
+    assert(!watch.isHidden());
     symbol<void (*)(void *, const QString &)>(lib, "_ZN12QSharePixmapC1ERK7QString")(
         reader, QString("camera_exdisplay"));
     QPixmap output;
@@ -541,6 +523,9 @@ void coverTest(void *lib, void **modelTable) {
     assert(ui.setCoverClosed(false) && !ui.coverActive() && ui.recording());
     assert(ui.startedClosed()); // Opening during the clip must not change its orientation.
     assert(!cover.takeShutter());
+    assert(!cover.sentFrame_ && cover.outerOnly());
+    QApplication::sendEvent(producer, &frameReady);
+    assert(!watch.isHidden());
     memset(fb, 0x77, prefix + frameBytes + 1);
     cover.elapsed_ = QTime::currentTime().addSecs(-8);
     assert(ui.pollCover() && !ui.coverActive() && ui.recording() && updates == 1);
@@ -550,6 +535,8 @@ void coverTest(void *lib, void **modelTable) {
     QApplication::sendEvent(&unrelated, &paint);
     assert(finder.paints == before && unrelated.paints == 1 && ui.recording());
     cover.panelFailed_ = true;
+    QApplication::sendEvent(producer, &frameReady);
+    assert(watch.isHidden()); // Native updates restored on panel failure.
     QApplication::sendEvent(&finder, &paint);
     assert(finder.paints == before + 1);
     cover.panelFailed_ = false;
