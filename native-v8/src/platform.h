@@ -31,6 +31,7 @@ class Platform : public QObject {
     void externalText(const QString &title, const QString &text, int durationSeconds = 10);
   signals:
     void flipChanged(bool closed);
+    void notificationTimedOut();
     void error(const QString &reason);
   private slots:
     void lidChanged(int state);

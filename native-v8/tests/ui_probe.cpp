@@ -498,6 +498,23 @@ class UiProbe {
         checkPaint(w, "contacts");
     }
     static void notificationPolicy(Window &w, uint32_t id) {
+        // Exercise both Qt connections without touching the speaker. The
+        // missing-finish timer itself is exercised by media-start-test.
+        QObject *sound = w.platform_.child(0, "tmm::MediaController");
+        // Do not pump unrelated roster/visibility events mid-scenario.
+        struct Pulse : public QTimer {
+            void fire() { emit timeout(); }
+        } pulse;
+        require(sound && QObject::connect(&pulse, SIGNAL(timeout()), sound,
+                                         SIGNAL(notificationTimedOut())),
+                "found platform notification controller");
+        const QString notice = w.notice_;
+        const size_t logged = w.log_.size();
+        pulse.fire();
+        require(w.log_.size() == logged + 1 &&
+                    w.log_.back().find("Звук уведомления остановлен") != std::string::npos &&
+                    w.notice_ == notice,
+                "notification timeout reaches the connection log without a popup");
         MessageRecord m = message(id, 300, false);
         size_t before = notifications.size();
         struct timespec stamp;

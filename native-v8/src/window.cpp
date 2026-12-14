@@ -97,6 +97,7 @@ Window::Window(const std::string &dir)
         closedAt_ = now();
     connect(&platform_, SIGNAL(flipChanged(bool)), this, SLOT(flipChanged(bool)));
     connect(&platform_, SIGNAL(error(const QString &)), this, SLOT(platformError(const QString &)));
+    connect(&platform_, SIGNAL(notificationTimedOut()), this, SLOT(notificationTimedOut()));
     connect(&player_, SIGNAL(error(const QString &)), this, SLOT(platformError(const QString &)));
     connect(&player_, SIGNAL(finished()), this, SLOT(mediaFinished()));
     connect(&player_, SIGNAL(positionChanged(unsigned int, unsigned int)), this,
@@ -315,6 +316,9 @@ void Window::info(const QString &s) {
     noticeUntil_ = now() + 7000;
     scheduleTick();
     update();
+}
+void Window::notificationTimedOut() {
+    note(std::string(u("Звук уведомления остановлен по тайм-ауту (3 с)").utf8()));
 }
 void Window::platformError(const QString &s) {
     if (sender() == &player_ && !stack_.empty() && view().context == "player-video")

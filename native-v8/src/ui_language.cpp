@@ -145,6 +145,7 @@ static const char *translations[][2] = {
     {"Включить оповещения", "Enable notifications"},
     {"Блокировать", "Lock"},
     {"Журнал связи", "Connection log"},
+    {"Звук уведомления остановлен по тайм-ауту (3 с)", "Notification sound timed out after 3 s"},
     {"О программе", "About"},
     {"Свернуть", "Minimize"},
     {"Выход", "Exit"},

@@ -8,6 +8,7 @@
 #undef private
 #include "media_test_observer.h"
 #include <qapplication.h>
+#include <qdatetime.h>
 #include <qmetaobject.h>
 #include <ezxsound.h>
 #include <dlfcn.h>
@@ -18,12 +19,17 @@
 #include <string>
 #include <unistd.h>
 MediaTestObserver::MediaTestObserver(tmm::MediaController &media)
-    : finishedCount(0), errorCount(0), reportedWhileActive(false), media_(media) {
+    : finishedCount(0), errorCount(0), timeoutCount(0), reportedWhileActive(false), media_(media) {
     assert(connect(&media, SIGNAL(finished()), this, SLOT(finished())));
+    assert(connect(&media, SIGNAL(notificationTimedOut()), this, SLOT(notificationTimedOut())));
     assert(connect(&media, SIGNAL(error(const QString &)), this, SLOT(error(const QString &))));
 }
 void MediaTestObserver::finished() {
     ++finishedCount;
+    reportedWhileActive = reportedWhileActive || media_.active();
+}
+void MediaTestObserver::notificationTimedOut() {
+    ++timeoutCount;
     reportedWhileActive = reportedWhileActive || media_.active();
 }
 void MediaTestObserver::error(const QString &reason) {
@@ -66,7 +72,7 @@ static void (*sendUnavailable)(QObject *);
 static bool inCallback;
 static unsigned short storedError;
 static unsigned codeReads;
-enum Behavior { Normal, FinishThenError, ErrorThenFinish, OpenFailure, VolumeFailure, PlayFailure };
+enum Behavior { Normal, EarlyPosition, FinishThenError, ErrorThenFinish, OpenFailure, VolumeFailure, PlayFailure };
 static Behavior behavior;
 AM_NORMAL_DEV_INTERFACE::AM_NORMAL_DEV_INTERFACE() {
     calls += 'D';
@@ -143,7 +149,9 @@ static bool muteEngine(QObject *, bool) {
 static bool playEngine(QObject *value, int mode) {
     assert(value == engine && mode == 1);
     calls += 'P';
-    if (behavior == FinishThenError)
+    if (behavior == EarlyPosition)
+        sendPosition(engine, 100, 600);
+    else if (behavior == FinishThenError)
         finishThenLateEvents();
     else if (behavior == ErrorThenFinish) {
         inCallback = true;
@@ -203,17 +211,17 @@ int main(int argc, char **argv) {
     assert(file >= 0);
     close(file);
     prepare(alert, Normal);
-    assert(alert.play(path, 30, true) && calls == "DROVP" && alert.startup_.isActive());
+    assert(alert.play(path, 30, true) && calls == "DROVP" && alert.deadline_.isActive());
     assert(alert.play("/missing-file.mp3", 90, true) && calls == "DROVP");
     finishThenLateEvents();
-    alert.startupTimeout(); // A ready timeout cannot override completion either.
-    assert(alert.pending_ == 2 && !alert.failed_ && !alert.startup_.isActive());
+    alert.playbackTimeout(); // A ready timeout cannot override completion either.
+    assert(alert.pending_ == 2 && !alert.failed_ && !alert.deadline_.isActive());
     assert(!observer.finishedCount && !observer.errorCount && codeReads == 0);
     assert(calls == "DROVP"); // No deletion inside a native callback.
     dispatch(app, alert);
     assert(observer.finishedCount == 1 && !observer.errorCount && calls == "DROVPXd");
     prepare(alert, FinishThenError);
-    assert(alert.play(path, 30, true) && alert.pending_ == 2 && !alert.startup_.isActive());
+    assert(alert.play(path, 30, true) && alert.pending_ == 2 && !alert.deadline_.isActive());
     dispatch(app, alert);
     assert(observer.finishedCount == 2 && !observer.errorCount);
     prepare(alert, ErrorThenFinish);
@@ -238,23 +246,71 @@ int main(int argc, char **argv) {
     prepare(alert, Normal);
     assert(alert.play(path, 30, true));
     sendPosition(engine, 100, 1000);
-    assert(!alert.startup_.isActive());
+    assert(alert.deadline_.isActive());
     sendError(engine, 2);
+    assert(!alert.deadline_.isActive());
+    alert.playbackTimeout();
     alert.stop();
     app.processEvents();
-    assert(!alert.pending_ && observer.errorCount == 4);
+    assert(!alert.pending_ && observer.errorCount == 4 && !observer.timeoutCount);
+    prepare(alert, EarlyPosition);
+    assert(alert.play(path, 30, true) && alert.elapsed_ == 100 && alert.deadline_.isActive());
+    alert.stop();
+    alert.playbackTimeout();
+    assert(calls == "DROVPXd" && !alert.deadline_.isActive() && !observer.timeoutCount);
+    // Drop playFinished after the first position. Further progress and
+    // coalesced alerts must not keep the device past the original deadline.
+    prepare(alert, Normal);
+    QTime clock;
+    clock.start();
+    assert(alert.play(path, 30, true));
+    sendPosition(engine, 100, 600);
+    while (alert.active() && clock.elapsed() < 5000) {
+        assert(alert.play(path, 30, true) && calls == "DROVP");
+        sendPosition(engine, 200, 600);
+        app.processEvents();
+        usleep(20000);
+    }
+    assert(clock.elapsed() >= 2800 && clock.elapsed() < 5000);
+    assert(!engine && !alert.active() && !alert.device_ && !alert.deadline_.isActive());
+    assert(!alert.pending_ && calls == "DROVPXd" && observer.timeoutCount == 1);
+    assert(observer.finishedCount == 2 && observer.errorCount == 4);
+    std::printf("V8 missing notification finish: released after %d ms\n", clock.elapsed());
     prepare(alert, Normal);
     assert(alert.play(path, 30, true));
-    alert.startupTimeout();
     sendFinished(engine);
     dispatch(app, alert);
-    assert(observer.errorCount == 5 &&
-           observer.lastError == QString::fromUtf8("Плеер не подтвердил запуск"));
+    assert(observer.finishedCount == 3 && observer.timeoutCount == 1 && calls == "DROVPXd");
+    // An alert which never reports a position is bounded as well.
+    prepare(alert, Normal);
+    assert(alert.play(path, 30, true));
+    alert.playbackTimeout();
+    assert(!alert.active() && calls == "DROVPXd" && observer.timeoutCount == 2);
+    prepare(alert, Normal);
+    assert(alert.play(path, 30, true));
+    sendUnavailable(engine);
+    assert(!alert.deadline_.isActive());
+    alert.playbackTimeout();
+    dispatch(app, alert);
+    assert(observer.timeoutCount == 2 && observer.errorCount == 5);
+    // Regular voice/video playback keeps the original startup-only guard.
+    prepare(media, Normal);
+    assert(media.play(path, 30, true) && media.deadline_.isActive());
+    media.playbackTimeout();
+    sendFinished(engine);
+    dispatch(app, media);
+    assert(normalObserver.errorCount == 1 &&
+           normalObserver.lastError == QString::fromUtf8("Плеер не подтвердил запуск"));
     prepare(media, Normal);
     assert(media.play(path, 30, true) && calls == "DMOVP");
+    sendPosition(engine, 100, 30000);
+    assert(!media.deadline_.isActive());
+    usleep(3200000);
+    app.processEvents();
+    assert(media.active() && !normalObserver.timeoutCount && observer.timeoutCount == 2);
     finishThenLateEvents();
     dispatch(app, media);
-    assert(normalObserver.finishedCount == 1 && !normalObserver.errorCount);
+    assert(normalObserver.finishedCount == 1 && normalObserver.errorCount == 1);
     assert(!observer.reportedWhileActive && !normalObserver.reportedWhileActive);
     unlink(path);
     std::puts("V8 player: stock start order, no flush/close/unmute, deferred first terminal "

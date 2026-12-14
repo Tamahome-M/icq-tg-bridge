@@ -110,6 +110,7 @@ class Window : public QWidget {
     void tick();
     void flipChanged(bool closed);
     void platformError(const QString &);
+    void notificationTimedOut();
     void captureReady(const QString &, const QString &);
     void captureError(const QString &);
     void captureCancelled();
