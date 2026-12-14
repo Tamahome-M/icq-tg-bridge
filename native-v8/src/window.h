@@ -271,6 +271,7 @@ class Window : public QWidget {
     void hotkey(int);
     void settingsChanged();
     unsigned unread() const;
+    bool chatVisible() const;
     void markVisibleChatRead();
     QString name(uint32_t) const;
     QString status(uint32_t) const;

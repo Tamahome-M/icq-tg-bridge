@@ -183,6 +183,7 @@ void Window::finishEdit(bool accept) {
             else
                 rebuildChat();
         }
+        markVisibleChatRead();
     }
     if (!accept) {
         update();

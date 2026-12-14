@@ -268,7 +268,6 @@ void Window::back() {
         if (!popup)
             popupBackdrop_ = QPixmap();
         if (view().kind == View::Chat) {
-            markVisibleChatRead();
             rebuildChat();
         } else if (view().kind == View::Roster)
             rebuildRoster();
@@ -278,6 +277,8 @@ void Window::back() {
         editor_->show();
         editor_->setFocus();
     }
+    // Closing an editor popup can reveal the editor, not the chat underneath.
+    markVisibleChatRead();
     syncVideoVisibility();
     update();
 }
@@ -332,8 +333,12 @@ unsigned Window::unread() const {
         count += i->second.unread;
     return count;
 }
+bool Window::chatVisible() const {
+    return !stack_.empty() && view().kind == View::Chat && !locked_ && !closed_ &&
+           isVisible() && (!editor_ || editor_->isHidden()) && !connectionProgressVisible();
+}
 void Window::markVisibleChatRead() {
-    if (stack_.empty() || locked_ || closed_ || !isVisible() || view().kind != View::Chat)
+    if (!chatVisible())
         return;
     std::map<uint32_t, ChatState>::iterator chat = chats_.find(view().uin);
     if (chat != chats_.end())
@@ -517,7 +522,8 @@ void Window::lock() {
     platform_.clearExternalText();
     pin_ = QString::null;
     pinWrong_ = false;
-    editorWasVisible_ = editor_ && editor_->isVisible();
+    // A minimized parent hides its children without closing the active editor.
+    editorWasVisible_ = editor_ && !editor_->isHidden();
     saveDraft();
     if (editor_)
         editor_->hide();

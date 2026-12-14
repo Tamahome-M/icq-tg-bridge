@@ -932,6 +932,21 @@ class UiProbe {
         w.back();
         w.edit(QString::fromLatin1("Message"), "message", "Draft survives PIN", a.uin);
         require(w.editor_->text() == "Draft survives PIN", "native editor draft");
+        w.incoming(message(a.uin, 3301, true));
+        require(w.chats_[a.uin].unread == 1, "editor covers incoming message in the same chat");
+        w.minimize();
+        w.incoming(message(a.uin, 3302, true));
+        w.resume();
+        require(w.editor_->isVisible() && w.chats_[a.uin].unread == 2,
+                "raising the editor keeps both unread messages");
+        w.editorMenu();
+        w.incoming(message(a.uin, 3303, true));
+        w.back();
+        require(w.editor_->isVisible() && w.chats_[a.uin].unread == 3,
+                "back from editor popup still covers the chat");
+        w.flipChanged(true);
+        w.flipChanged(false);
+        require(w.chats_[a.uin].unread == 3, "opening lid returns to editor without reading chat");
         QApplication::sendPostedEvents();
         fprintf(stderr, "INPUT layout: visible=%d editor=%d,%d %dx%d indicator=%d,%d %dx%d\n",
                 w.inputIndicator_->isVisible(), w.editor_->x(), w.editor_->y(), w.editor_->width(),
@@ -970,6 +985,20 @@ class UiProbe {
         w.key(KEYCODE_4);
         require(!w.locked_ && w.editor_->isVisible() && w.editor_->text() == "Draft survives PIN",
                 "PIN restores same editor and draft");
+        require(w.chats_[a.uin].unread == 3, "restoring editor after PIN keeps unread messages");
+        w.finishEdit(false);
+        require(w.chats_[a.uin].unread == 0, "closing editor reveals and reads the chat");
+        w.edit(QString::fromLatin1("Message"), "message", "", a.uin);
+        w.incoming(message(a.uin, 3304, true));
+        w.minimize();
+        w.lock();
+        w.resume();
+        w.unlock();
+        require(w.editor_->isVisible() && w.chats_[a.uin].unread == 1,
+                "locking a hidden window restores the editor before testing chat visibility");
+        w.finishEdit(true);
+        require(w.chats_[a.uin].unread == 0, "confirming editor returns to readable chat");
+        w.edit(QString::fromLatin1("Message"), "message", "Draft survives PIN", a.uin);
         w.finishEdit(false);
         w.settings_.set("lock_pin", "");
         w.lock();

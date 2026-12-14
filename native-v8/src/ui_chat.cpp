@@ -189,6 +189,8 @@ void Window::consume(const Event &e) {
     if (e.type == Event::State) {
         unsigned before = connectionState_;
         connectionState_ = e.state;
+        if (before == Event::Connecting || before == Event::Reconnecting)
+            markVisibleChatRead();
         updateSystemStatusIcon();
         if (e.state == Event::Online) {
             connectionErrorShown_ = false;
@@ -706,8 +708,7 @@ void Window::incoming(const MessageRecord &m) {
         target.top = std::max(0, target.top - int(trim));
         rebuildChat(target, false);
     }
-    bool visible =
-        !locked_ && !closed_ && isVisible() && view().kind == View::Chat && view().uin == m.uin;
+    const bool visible = chatVisible() && view().uin == m.uin;
     if (!m.outgoing && !visible)
         ++chat.unread;
     if (!m.outgoing)
