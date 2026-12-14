@@ -68,8 +68,13 @@ void Window::beginCapture(unsigned kind, uint32_t target) {
     player_.stop();
     if (kind == 1)
         capture_.capturePhoto(u(path));
-    else
-        capture_.recordVideo(u(path), 30);
+    else {
+        const bool cover = settingFlag(settings_, "circle_cover");
+        const std::string size = settingValue(settings_, "circle_size");
+        capture_.recordVideo(u(path), 30, cover, size == "320x240");
+        if (!capture_.coverStatus().isEmpty())
+            note(std::string(capture_.coverStatus().utf8()));
+    }
     resume();
 }
 void Window::startVoiceRecording() {

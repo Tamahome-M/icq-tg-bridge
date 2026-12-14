@@ -19,7 +19,7 @@ CXXFLAGS := -std=c++98 -Os -fno-expensive-optimizations -Wall -Wextra -fno-excep
 LDFLAGS := -L$(BUILD)/sdk-link -L$(QT)/lib -L$(EZX)/lib -L$(SYS)/lib -Wl,-rpath-link,$(QT)/lib:$(EZX)/lib:$(SYS)/lib
 SOURCES := $(wildcard src/*.cpp)
 OBJECTS := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SOURCES))
-MOCS := window platform media capture external_display
+MOCS := window platform media capture external_display camera_cover
 MOC_OBJECTS := $(addprefix $(BUILD)/moc_,$(addsuffix .o,$(MOCS)))
 CORE := $(BUILD)/crypto.o $(BUILD)/settings.o $(BUILD)/storage.o
 $(BUILD)/client.o $(BUILD)/transport.o $(BUILD)/oscar.o $(BUILD)/dns.o $(BUILD)/main.o: CXXFLAGS += -fexceptions

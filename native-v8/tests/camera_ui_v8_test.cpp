@@ -1,12 +1,15 @@
 // Real V8 Qt/metaobjects; camera widgets and completed shots are fixtures.
 // This verifies key routing/result ownership, not physical camera operation.
-#include <qapplication.h>
+#include "zapplication_v8.h"
 #include <qdialog.h>
 #include <qevent.h>
 #include <qmetaobject.h>
 #include <qguardedptr.h>
+#include <qpixmap.h>
+#include <qdatetime.h>
 #define private public
 #include "camera_ui_v8.h"
+#include "camera_cover.h"
 #undef private
 #include <ZKeyDef.h>
 #include <dlfcn.h>
@@ -15,6 +18,76 @@
 #include <string.h>
 #include <unistd.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <linux/fb.h>
+#include <linux/motfb.h>
+extern "C" void UTIL_SetPowerOnHandleStatus(int);
+extern "C" void UTIL_SetFlipStatus(int);
+extern "C" void UTIL_SetKeypadLockStatus(bool);
+// Only the physical panel and its ioctls are emulated. Exercise real mmap,
+// including a non-aligned start of the CLI region of the shared framebuffer.
+static const int prefix = 1232, frameBytes = 720 * 320;
+static int backing = -1, panelFd, updates;
+static bool swapped, badSize, refuseUpdate;
+// Let the firmware build both real OverlayVF buffer layouts. Only its LCD
+// device is substituted, and these exports are confined to this test ELF.
+static unsigned char lcd[2][frameBytes];
+static int rgbLayer, layerSaved[3];
+extern "C" int _ZN9QLCDLayer4openEv(int *layer) {
+    layerSaved[0] = layer[7];
+    layerSaved[1] = layer[8];
+    layerSaved[2] = layer[11];
+    layer[7] = 240 * 320;
+    layer[8] = 240 * 320 * 3 / 2;
+    layer[11] = rgbLayer;
+    return 1;
+}
+extern "C" unsigned char *_ZN9QLCDLayer4baseEv(void *) { return lcd[0]; }
+extern "C" unsigned char *_ZN9QLCDLayer4backEv(void *) { return lcd[1]; }
+extern "C" void _ZN9QLCDLayer4flipEv(void *) {}
+extern "C" void _ZN9QLCDLayer11resetRegionEiiii(void *, int, int, int, int) {}
+extern "C" void _ZN9QLCDLayer5closeEv(int *layer) {
+    layer[7] = layerSaved[0];
+    layer[8] = layerSaved[1];
+    layer[11] = layerSaved[2];
+}
+extern "C" int __wrap_open64(const char *path, int flags) {
+    assert(!strcmp(path, "/dev/fb/2") && flags == O_RDWR);
+    assert(backing >= 0);
+    return panelFd = dup(backing);
+}
+extern "C" int __wrap_ioctl(int fd, unsigned long cmd, unsigned long arg) {
+    assert(fd == panelFd);
+    if (cmd == FBIOGET_FSCREENINFO) {
+        fb_fix_screeninfo *fix = reinterpret_cast<fb_fix_screeninfo *>(arg);
+        strcpy(fix->id, "DISP3 BG");
+        fix->smem_start = 0x100000 + prefix;
+        fix->smem_len = frameBytes - (badSize ? 1 : 0);
+        fix->line_length = 720;
+    } else if (cmd == FBIOGET_VSCREENINFO) {
+        fb_var_screeninfo *var = reinterpret_cast<fb_var_screeninfo *>(arg);
+        var->xres = 240;
+        var->yres = 320;
+        var->bits_per_pixel = 24;
+        var->red.offset = 12;
+        var->green.offset = 6;
+        var->red.length = var->green.length = var->blue.length = 6;
+    } else if (cmd == FBIOGET_CURRENT_PANEL)
+        *reinterpret_cast<unsigned long *>(arg) = swapped ? MAIN_PANEL : CLI_PANEL;
+    else {
+        assert(cmd == 0x40044dea && arg == UPDATE_STATIC_IMAGE);
+        if (refuseUpdate) {
+            errno = EIO;
+            return -1;
+        }
+        ++updates;
+    }
+    return 0;
+}
 namespace {
 template <class T> T fn(void *value) {
     T result;
@@ -158,11 +231,298 @@ QMetaObject *nativeMeta(void *library, const char *tableName) {
     // No camera/widget constructor or hardware operation is called here.
     return fn<QMetaObject *(*)(void *)>(table[6])(0);
 }
+template <class T> T symbol(void *lib, const char *name) {
+    void *p = dlsym(lib, name);
+    assert(p);
+    return fn<T>(p);
+}
+typedef void (*Action)(void *);
+typedef void *(*Get)(void *);
+void saveSurface(QPixmap &output, const char *path) {
+    FILE *file = fopen(path, "wb");
+    assert(file);
+    for (int y = 0; y < output.height(); ++y)
+        assert(fwrite(output.scanLine(y), 1, 720, file) == 720);
+    assert(fclose(file) == 0);
+}
+void openLidTest(void *lib, tmm::CameraUiV8 &ui, QDialog &dialog) {
+    UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+    char name[] = "/state/open-fb2-XXXXXX";
+    backing = mkstemp(name);
+    assert(backing >= 0 && !unlink(name) && !ftruncate(backing, prefix + frameBytes));
+    for (rgbLayer = 0; rgbLayer < 2; ++rgbLayer) {
+        unsigned long vf[32] = {0};
+        symbol<void (*)(void *, QObject *)>(lib, "_ZN16CAM_UI_OverlayVFC1EP7QObject")(vf, &dialog);
+        symbol<void (*)(void *, int, int, int, int)>(
+            lib, "_ZN16CAM_UI_OverlayVF15setDisplayRangeEiiii")(vf, 8, 12, 224, 268);
+        void *ptr = vf;
+        memcpy(model.bytes + 0x1ac, &ptr, 4);
+        memcpy(model.bytes + 0x204, &ptr, 4);
+        for (int i = 0; i < 2; ++i) {
+            memset(lcd[i], 128, frameBytes);
+            // With this crop the rightmost pixel of row 34 becomes the
+            // top-left corner. Mark both hardware pages with a white pixel.
+            int pos = 34 * 240 + 231;
+            if (rgbLayer)
+                memset(lcd[i] + pos * 3, 255, 3);
+            else
+                lcd[i][pos] = 235;
+        }
+        symbol<Action>(lib, "_ZN16CAM_UI_OverlayVF12notifyUpdateEv")(vf);
+        assert(ui.pollCover() && !ui.coverActive() && !ui.recording());
+        fprintf(stderr, "OPEN LID %s\n", ui.coverStatus().utf8().data());
+        assert(ui.coverStatus().contains(rgbLayer ? "overlay 6a 224x268" : "overlay ce 224x268"));
+        assert(ui.coverStatus().contains("fb2=ok") && updates == 1);
+        assert(ui.cover_->frame_.scanLine(52)[12 * 3] == 255);
+        if (rgbLayer)
+            saveSurface(ui.cover_->frame_, "/state/open.rgba6666");
+        if (rgbLayer) {
+            UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+            assert(ui.setCoverClosed(true));
+            symbol<Action>(lib, "_ZN3CLI17BaseFeatureClient12sessionBeganEv")(ui.cover_->client_);
+            assert(ui.pollCover() && ui.cover_->waiting_ && ui.cover_->sentFrame_);
+            assert(ui.cover_->shared_.scanLine(267)[227 * 3] == 255);
+            symbol<void (*)(void *, int, int)>(lib, "_ZN3CLI12CameraClient10getMessageEii")(
+                ui.cover_->client_, 25, 0);
+            assert(ui.cover_->shown_ && !ui.recording() && updates == 1);
+            UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+            assert(ui.setCoverClosed(false));
+        } else {
+            ui.cover_->close();
+            assert(updates == 2);
+        }
+        updates = 0;
+        symbol<Action>(lib, "_ZN16CAM_UI_OverlayVFD1Ev")(vf);
+    }
+    close(backing);
+    backing = -1;
+    memset(model.bytes + 0x204, 0xa5, 4);
+}
+// Stock firmware VF producer and a second consumer of the named surface.
+// The radio, sensor, encoder and openwindow process are not emulated.
+void coverTest(void *lib, void **modelTable) {
+    FixtureDialog dialog;
+    VideoView view(&dialog);
+    dialog.show();
+    view.show();
+    tmm::CameraUiV8 ui(&dialog, lib, true);
+    enableFixture(ui, modelTable);
+    assert(!ui.coverActive() && !ui.setCoverClosed(true));
+    memcpy(&ui.dialogVtable_, &dialog, 4);
+    void *frame[2] = {0, &view};
+    void *framePointer = frame;
+    memcpy(reinterpret_cast<char *>(&dialog) + 264, &framePointer, 4);
+    assert(ui.viewfinder(&dialog) == &view);
+    assert(nativeMeta(lib, "_ZTV10CAM_UI_Dlg")->slot("flipStatusChanged(int)", true));
+    ui.cover_ = new tmm::CameraCover(30);
+    tmm::CameraCover &cover = *ui.cover_;
+    assert(cover.load(lib));
+    openLidTest(lib, ui, dialog);
+    Action begin = symbol<Action>(lib, "_ZN3CLI17BaseFeatureClient12sessionBeganEv");
+    typedef void (*Receive)(void *, int, int);
+    Receive receive = symbol<Receive>(lib, "_ZN3CLI12CameraClient10getMessageEii");
+    UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+    assert(ui.setCoverClosed(true) && ui.coverActive());
+    assert(view.presses == 0 && !ui.recording());
+    // A second producer must neither overwrite nor remove this session.
+    tmm::CameraCover other(30);
+    assert(other.load(lib) && !other.open());
+    begin(cover.client_);
+    assert(cover.ready_);
+    memset(model.bytes + 0x1ac, 0, 4);
+    assert(!cover.copyFrame(model.bytes) && cover.status().contains("switch-vf"));
+    memset(model.bytes + 0x204, 0, 4); // The camera has not published a VF yet.
+    assert(ui.pollCover() && cover.waiting_ && !cover.sentFrame_);
+    receive(cover.client_, 25, 0); // A rendered waiting message is not a preview.
+    assert(!cover.shown_ && !cover.waiting_);
+    receive(cover.client_, 20, 0);
+    assert(!cover.takeShutter()); // No recording before the first visible frame.
+    unsigned long vf[32] = {0}, reader[9] = {0};
+    symbol<void (*)(void *, QObject *, QObject *, int, int, int, int)>(
+        lib, "_ZN15CAM_UI_PixmapVFC1EP7QObjectS1_iiii")(vf, 0, &dialog, 1000, 240, 320, -1);
+    void *ptr = vf;
+    memcpy(model.bytes + 0x1ac, &ptr, 4);
+    memcpy(model.bytes + 0x204, &ptr, 4);
+    symbol<void (*)(void *, const QString &)>(lib, "_ZN12QSharePixmapC1ERK7QString")(
+        reader, QString("camera_exdisplay"));
+    QPixmap output;
+    symbol<void (*)(void *, QPixmap &)>(lib, "_ZN12QSharePixmap6attachER7QPixmap")(reader, output);
+    assert(output.width() == 240 && output.height() == 320 && output.depth() == 24);
+    unsigned long overlay[64] = {0};
+    unsigned char luma[4 * 12], cb[4 * 6], cr[4 * 6];
+    memset(luma, 16, sizeof(luma));
+    memset(cb, 128, sizeof(cb));
+    memset(cr, 128, sizeof(cr));
+    luma[5] = 235; // mirrored to top left, then rotated to bottom right when folded
+    symbol<void (*)(void *, int)>(lib, "_ZN9CAM_ImageC1Ei")(overlay, 0);
+    symbol<void (*)(void *, int, int, int, unsigned char *, unsigned char *, unsigned char *, int, int)>(
+        lib, "_ZN9CAM_Image8setImageE16_CAM_IMG_FMTTYPE13_CAM_IMG_SIZEPhS2_S2_ii")(
+        overlay, 0xce, 8, 4, luma, cb, cr, 12, 6);
+    assert(cover.copyImage(overlay));
+    assert(cover.frame_.scanLine(267)[227 * 3] == 255 && cover.frame_.scanLine(52)[12 * 3] == 0);
+    symbol<Action>(lib, "_ZN9CAM_ImageD1Ev")(overlay);
+    unsigned char packed[4 * 36] = {0};
+    packed[3 * 5] = 77;
+    packed[3 * 5 + 2] = 2;
+    packed[36 * 3 + 3 * 2] = 92;
+    symbol<void (*)(void *, int)>(lib, "_ZN9CAM_ImageC1Ei")(overlay, 0);
+    assert(symbol<int (*)(void *, int, int, int, unsigned char *, int, int)>(
+        lib, "_ZN9CAM_Image8setImageE16_CAM_IMG_FMTTYPE13_CAM_IMG_SIZEPhii")(
+        overlay, 0x6a, 8, 4, packed, sizeof(packed), 36) == 0);
+    assert(cover.copyImage(overlay));
+    assert(cover.frame_.scanLine(267)[227 * 3] == 77 && cover.frame_.scanLine(267)[227 * 3 + 2] == 254);
+    assert(cover.frame_.scanLine(52)[12 * 3] == 92 && packed[3 * 5 + 2] == 2);
+    overlay[0x58 / 4] = 36 * 3 + 23;
+    assert(!cover.copyImage(overlay));
+    overlay[0x58 / 4] = sizeof(packed);
+    overlay[0x44 / 4] = 23;
+    assert(!cover.copyImage(overlay));
+    overlay[0x44 / 4] = 36;
+    symbol<Action>(lib, "_ZN9CAM_ImageD1Ev")(overlay);
+    for (int i = 0; i < 3; ++i) {
+        void *buffer = symbol<void *(*)(void *, bool)>(lib, "_ZN9CAM_UI_VF11grabBufferWEb")(vf, false);
+        assert(buffer);
+        void *image = symbol<Get>(lib, "_ZN17CAM_CORE_VFBuffer8getImageEv")(buffer);
+        unsigned char *pixels = static_cast<unsigned char *>(symbol<Get>(lib, "_ZNK9CAM_Image4dataEv")(image));
+        assert(pixels && symbol<int (*)(void *)>(lib, "_ZNK9CAM_Image7dataLenEv")(image) == 240 * 320 * 3);
+        for (int y = 0; y < 320; ++y)
+            for (int x = 0; x < 240; ++x) {
+                unsigned char *p = pixels + (240 * y + x) * 3;
+                p[0] = x;
+                p[1] = y;
+                p[2] = 252 + i;
+            }
+        symbol<Action>(lib, "_ZN9CAM_UI_VF12notifyUpdateEv")(vf);
+        assert(ui.pollCover() && cover.waiting_);
+        receive(cover.client_, 25, 0);
+        assert(cover.shown_ && !cover.waiting_);
+        assert(output.scanLine(52)[12 * 3] == 0 && output.scanLine(52)[12 * 3 + 1] == 23);
+        assert(output.scanLine(267)[227 * 3] == 239 && output.scanLine(267)[227 * 3 + 1] == 40);
+        assert(output.scanLine(267)[227 * 3 + 2] == 252 + i);
+        assert(pixels[0] == 0 && pixels[239 * 3] == 239);
+    }
+    saveSurface(output, "/state/ready.rgba6666");
+    unsigned char square[216][216 * 3];
+    for (int row = 0; row < 216; ++row)
+        memcpy(square[row], output.scanLine(52 + row) + 12 * 3, sizeof(square[row]));
+    receive(cover.client_, 20, 0);
+    key(view, KEYCODE_IMAGING, true);
+    key(view, KEYCODE_IMAGING, false);
+    assert(ui.pollCover() && ui.recording() && view.presses == 1);
+    assert(ui.startedClosed());
+    receive(cover.client_, 20, 0);
+    assert(ui.pollCover() && ui.recording() && !view.stops);
+    receive(cover.client_, 25, 0);
+    assert(ui.pollCover() && cover.waiting_ && cover.recording_);
+    receive(cover.client_, 25, 0);
+    cover.elapsed_ = QTime::currentTime().addSecs(-8);
+    assert(ui.pollCover() && cover.recording_);
+    receive(cover.client_, 25, 0);
+    saveSurface(output, "/state/recording.rgba6666");
+    for (int row = 0; row < 216; ++row)
+        assert(!memcmp(square[row], output.scanLine(52 + row) + 12 * 3, sizeof(square[row])));
+    // 8 s of the 30 s limit should fill just over a quarter of the bar.
+    assert(output.scanLine(268)[50 * 3 + 1] != output.scanLine(268)[120 * 3 + 1]);
+    receive(cover.client_, 22, 0); // Outer shell hides just before unfolding.
+    assert(ui.pollCover() && !cover.ready_ && !cover.takeShutter());
+    symbol<Action>(lib, "_ZN12QSharePixmap6detachEv")(reader);
+    symbol<Action>(lib, "_ZN12QSharePixmapD1Ev")(reader);
+    UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+    assert(ui.setCoverClosed(false) && !ui.coverActive() && ui.recording());
+    assert(ui.startedClosed()); // Opening during the clip must not change its orientation.
+    assert(!cover.takeShutter());
+    char name[] = "/state/test-fb2-XXXXXX";
+    backing = mkstemp(name);
+    assert(backing >= 0 && !unlink(name) && !ftruncate(backing, prefix + frameBytes + 1));
+    unsigned char *fb = static_cast<unsigned char *>(mmap(0, prefix + frameBytes + 1,
+                                  PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0));
+    assert(fb != MAP_FAILED);
+    memset(fb, 0x77, prefix + frameBytes + 1);
+    cover.elapsed_ = QTime::currentTime().addSecs(-8);
+    assert(ui.pollCover() && !ui.coverActive() && ui.recording() && updates == 1);
+    assert(!cover.panelFailed_ && ui.coverStatus().contains("fb2=ok"));
+    assert(fb[prefix - 1] == 0x77 && fb[prefix + frameBytes] == 0x77);
+    assert(fb[prefix + 720 * 267 + 227 * 3] == 239);
+    assert(fb[prefix + 720 * 267 + 227 * 3 + 1] == 40);
+    assert(fb[prefix + 720 * 52 + 12 * 3] == 0);
+    assert(fb[prefix + 720 * 52 + 12 * 3 + 2] == 254);
+    assert(!view.stops && view.presses == 1);
+    cover.panel_.release();
+    assert(updates == 2);
+    for (int i = 0; i < prefix + frameBytes + 1; ++i)
+        assert(fb[i] == 0x77);
+    swapped = true;
+    assert(!cover.panel_.present(cover.frame_) && updates == 2);
+    swapped = false;
+    badSize = true;
+    assert(!cover.panel_.present(cover.frame_) && updates == 2);
+    badSize = false;
+    refuseUpdate = true;
+    cover.panelTime_ = QTime();
+    assert(ui.pollCover() && cover.panelFailed_ && ui.recording());
+    assert(ui.coverStatus().contains("fb2=update/5") && fb[prefix] == 0x77);
+    refuseUpdate = false;
+    assert(cover.panel_.present(cover.frame_));
+    fb[prefix] = 11; // A new system notification owns the outside display.
+    assert(!cover.panel_.present(cover.frame_) && fb[prefix] == 11);
+    assert(cover.panel_.present(cover.frame_));
+    UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+    assert(ui.setCoverClosed(true) && !view.stops);
+    assert(fb[prefix] == 11 && !munmap(fb, prefix + frameBytes + 1));
+    close(backing);
+    backing = -1;
+    begin(cover.client_);
+    assert(cover.ready_);
+    assert(ui.pollCover() && cover.waiting_ && cover.elapsed_.elapsed() >= 8000);
+    receive(cover.client_, 25, 0);
+    key(view, KEYCODE_SIDE_SELECT, true, true);
+    assert(ui.pollCover() && ui.recording());
+    key(view, KEYCODE_SIDE_SELECT, true);
+    key(view, KEYCODE_SIDE_SELECT, false);
+    assert(ui.pollCover() && !ui.recording() && view.stops == 1);
+    assert(ui.startedClosed());
+    receive(cover.client_, 20, 0);
+    assert(ui.pollCover() && view.presses == 1);
+    VideoPreview saved(&dialog);
+    saved.show();
+    drain();
+    assert(dialog.result() == QDialog::Accepted && accepted == 6 && cancelled == 3);
+    ui.detach();
+    UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+    memset(reinterpret_cast<char *>(&dialog) + 264, 0, 4);
+    assert(!ui.coverActive());
+    assert(other.open());
+    other.lastAck_ = -5100;
+    assert(!other.tick(0, false) && !other.takeShutter());
+    assert(other.failure() == QString::fromUtf8("Нет связи с экраном"));
+    other.close();
+    assert(other.open());
+    begin(other.client_);
+    assert(other.tick(0, false));
+    receive(other.client_, 25, 0);
+    other.lastAck_ = -5100;
+    assert(!other.tick(0, false) && other.failure() == QString::fromUtf8("Нет кадра камеры"));
+    other.close();
+    assert(other.open());
+    begin(other.client_);
+    assert(other.tick(model.bytes, false) && other.sentFrame_);
+    other.lastAck_ = -5100;
+    assert(!other.tick(model.bytes, false));
+    assert(other.failure() == QString::fromUtf8("Экран не подтвердил кадр"));
+    other.close();
+    symbol<Action>(lib, "_ZN15CAM_UI_PixmapVFD1Ev")(vf);
+    memset(model.bytes + 0x1ac, 0, 4);
+    memset(model.bytes + 0x204, 0, 4);
+    fprintf(stderr, "COVER PASS: RGB666/YUV422, stock VF, CLI, open FB2, restore, flips and shutter\n");
+}
 } // namespace
 int main(int argc, char **argv) {
     if (!getenv("V8_QWS_LOCAL_ONLY"))
         return 3;
-    QApplication app(argc, argv, QApplication::GuiServer);
+    ZApplication app(argc, argv, QApplication::GuiServer);
+    UTIL_SetPowerOnHandleStatus(10);
+    UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+    UTIL_SetKeypadLockStatus(false);
     void *library = dlopen("libezxcamera.so.1", RTLD_NOW | RTLD_GLOBAL);
     assert(library && sizeof(void *) == 4);
     QMetaObject *videoMeta = nativeMeta(library, "_ZTV26CAM_UI_VideoViewfinderView");
@@ -236,6 +596,7 @@ int main(int argc, char **argv) {
         key(view, KEYCODE_5, true);
         key(view, KEYCODE_5, false);
         assert(view.presses == 1 && ui.recording());
+        assert(!ui.startedClosed());
         unsigned char before[640];
         memcpy(before, model.bytes, sizeof(before));
         assert(ui.recording());
@@ -376,6 +737,7 @@ int main(int argc, char **argv) {
         frame = 0;
         memcpy(reinterpret_cast<char *>(&dialog) + 264, &frame, 4);
     }
+    coverTest(library, modelTable);
     fprintf(stderr,
             "CAMERA UI PASS: real native stop metadata, scoped Fire/5 start and Fire/5/RSK stop, "
             "repeat "

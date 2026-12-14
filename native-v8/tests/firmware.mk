@@ -1,3 +1,4 @@
+CAMERA_UI := $(BUILD)/camera_ui_v8.o $(BUILD)/camera_cover.o $(BUILD)/camera_panel.o $(BUILD)/moc_camera_cover.o $(BUILD)/ui_language.o
 # Build with: make -f Makefile -f tests/firmware.mk SDK=... firmware-tests
 # Run only against an extracted, matching V8 firmware under ARM QEMU.
 # FIRMWARE_LIBS must resolve firmware absolute symlinks (host-side links).
@@ -26,10 +27,10 @@ $(BUILD)/moc_capture_test_observer.cpp: tests/capture_test_observer.h | $(BUILD)
 	$(MOC) $< -o $@
 $(BUILD)/moc_capture_test_observer.o: $(BUILD)/moc_capture_test_observer.cpp tests/capture_test_observer.h $(QT_COMPAT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Itests -c $< -o $@
-$(BUILD)/capture-lifecycle-test: tests/capture_lifecycle_test.cpp tests/capture_test_observer.h $(BUILD)/capture.o $(BUILD)/camera_ui_v8.o $(BUILD)/capture_codec.o $(BUILD)/capture_media.o $(BUILD)/moc_capture.o $(BUILD)/moc_capture_test_observer.o $(BUILD)/sdk-link/.ready
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -Wl,-E $< $(BUILD)/capture.o $(BUILD)/camera_ui_v8.o $(BUILD)/capture_codec.o $(BUILD)/capture_media.o $(BUILD)/moc_capture.o $(BUILD)/moc_capture_test_observer.o -lezxsound -lqte-mt -ldl -lpthread -o $@
-$(BUILD)/camera-filename-test: tests/camera_filename_test.cpp $(BUILD)/capture.o $(BUILD)/camera_ui_v8.o $(BUILD)/capture_codec.o $(BUILD)/capture_media.o $(BUILD)/moc_capture.o $(BUILD)/sdk-link/.ready
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/capture.o $(BUILD)/camera_ui_v8.o $(BUILD)/capture_codec.o $(BUILD)/capture_media.o $(BUILD)/moc_capture.o -lezxsound -lqte-mt -ldl -lpthread -o $@
+$(BUILD)/capture-lifecycle-test: tests/capture_lifecycle_test.cpp tests/capture_test_observer.h $(BUILD)/capture.o $(CAMERA_UI) $(BUILD)/capture_codec.o $(BUILD)/capture_media.o $(BUILD)/moc_capture.o $(BUILD)/moc_capture_test_observer.o $(BUILD)/sdk-link/.ready
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -Wl,-E $< $(BUILD)/capture.o $(CAMERA_UI) $(BUILD)/capture_codec.o $(BUILD)/capture_media.o $(BUILD)/moc_capture.o $(BUILD)/moc_capture_test_observer.o -lezxsound -lezxappbase -lqte-mt -ldl -lpthread -o $@
+$(BUILD)/camera-filename-test: tests/camera_filename_test.cpp $(BUILD)/capture.o $(CAMERA_UI) $(BUILD)/capture_codec.o $(BUILD)/capture_media.o $(BUILD)/moc_capture.o $(BUILD)/sdk-link/.ready
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/capture.o $(CAMERA_UI) $(BUILD)/capture_codec.o $(BUILD)/capture_media.o $(BUILD)/moc_capture.o -lezxsound -lezxappbase -lqte-mt -ldl -lpthread -o $@
 $(BUILD)/media-lifecycle-test: tests/media_lifecycle_test.cpp $(BUILD)/media.o $(BUILD)/moc_media.o $(BUILD)/sdk-link/.ready
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/media.o $(BUILD)/moc_media.o -lezxsound -lqte-mt -ldl -o $@
 $(BUILD)/moc_media_test_observer.cpp: tests/media_test_observer.h | $(BUILD)
@@ -58,11 +59,13 @@ firmware-check: firmware-tests
 	@echo 'platform-widget-test requires the isolated QWS/framebuffer runner; see VALIDATION.md'
 
 # Native camera widget flow requires QWS; run with tests/run_qws.py.
-$(BUILD)/camera-ui-v8-test: tests/camera_ui_v8_test.cpp $(BUILD)/camera_ui_v8.o $(BUILD)/sdk-link/.ready
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/camera_ui_v8.o -lqte-mt -lezxappbase -ldl -o $@
+$(BUILD)/camera-ui-v8-test: tests/camera_ui_v8_test.cpp $(CAMERA_UI) $(BUILD)/sdk-link/.ready
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -Wl,--export-dynamic,--wrap=open64,--wrap=ioctl $< $(CAMERA_UI) -lqte-mt -lezxappbase -ldl -o $@
 
+$(BUILD)/camera-size-v8-test: tests/camera_size_v8_test.cpp $(CAMERA_UI) $(BUILD)/capture_media.o $(BUILD)/sdk-link/.ready
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(CAMERA_UI) $(BUILD)/capture_media.o -lqte-mt -lezxappbase -ldl -o $@
 .PHONY: camera-ui-v8-test
-camera-ui-v8-test: $(BUILD)/camera-ui-v8-test
+camera-ui-v8-test: $(BUILD)/camera-ui-v8-test $(BUILD)/camera-size-v8-test
 
 # Test only in an isolated Qt/QWS server, not against the phone's header daemon.
 $(BUILD)/moc_status_icon_observer.cpp: tests/status_icon_observer.h | $(BUILD)

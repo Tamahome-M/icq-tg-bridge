@@ -673,6 +673,32 @@ class UiProbe {
         reset(w);
         w.settingsMenu();
         menu(w, settings, COUNT(settings), "settings top-level labels/order match Java V8");
+        choose(w, "settings:camera");
+        require(w.view().context == "camera" && index(w, "field:circle_cover") == 2 &&
+                    !settingFlag(w.settings_, "circle_cover"),
+                "outer video preview starts disabled in camera settings");
+        footer(w, "Назад", "Сохр.", "camera settings have Back and Save");
+        require(index(w, "field:circle_size") == 3 && settingValue(w.settings_, "circle_size") == "352x288",
+                "native CIF is the default video note size");
+        choose(w, "field:circle_cover");
+        require(settingFlag(w.settingsDraft_, "circle_cover") &&
+                    !settingFlag(w.settings_, "circle_cover"),
+                "outer screen toggle remains a draft");
+        w.key(KEYCODE_LSK);
+        require(!settingFlag(w.settings_, "circle_cover"), "Back discards outer preview");
+        w.showSettings("camera");
+        choose(w, "field:circle_cover");
+        w.chooseSetting("circle_size");
+        require(index(w, "set:circle_size:320x240") >= 0 && index(w, "set:circle_size:352x288") >= 0,
+                "camera offers both stock recording sizes");
+        choose(w, "set:circle_size:320x240");
+        w.key(KEYCODE_RSK);
+        Settings cameraReload;
+        std::string cameraError;
+        require(cameraReload.load(w.settings_.path(), cameraError) &&
+                    settingFlag(cameraReload, "circle_cover") &&
+                    settingValue(cameraReload, "circle_size") == "320x240",
+                "outer preview persists after Save and reopening settings");
         w.showSettings("interface");
         // Options.java: one form, four separator groups, no detached Chat/Light page.
         const char *interfaceActions[] = {"field:lock_pin",       "field:flip_lock_minutes",

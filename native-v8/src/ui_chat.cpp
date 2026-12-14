@@ -742,7 +742,7 @@ void Window::notify(const MessageRecord &m) {
     platform_.notifyMessage(sound.empty() ? QString::null
                                           : u(sound == "tone" ? sound : "sounds/" + sound),
                             volume, vibration);
-    if (closed_) {
+    if (closed_ && !capture_.coverActive()) {
         bool preview = settingFlag(settings_, "external_preview") && !locked_;
         platform_.externalText(preview ? name(m.uin) : u("TeleMotoMax"),
                                preview ? u(m.text)

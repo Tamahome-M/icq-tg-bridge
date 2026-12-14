@@ -92,6 +92,9 @@ class Window : public QWidget {
     void saveState();
     void suspend();
     void resume();
+    bool cameraOnCover() const {
+        return closed_ && capture_.coverActive();
+    }
 
   protected:
     void paintEvent(QPaintEvent *);

@@ -63,6 +63,8 @@ static const SettingField fields[] = {
     {"camera", "camera_encoding", "Формат снимка", "jpeg", "jpeg=jpeg", 0, false},
     {"camera", "camera_size", "Разрешение", "960x1280",
      "=как решит телефон|176x144|320x240|960x1280|480x640|640x480|240x320|160x120", 0, false},
+    {"camera", "circle_cover", "Внешний экран", "0", "0=Нет|1=Да", 0, false},
+    {"camera", "circle_size", "Размер кружка", "352x288", "352x288|320x240", 0, false},
     {"media", "photo_size", "Фото: размер", "",
      "=как в профиле моста|176x176|176x220|240x320|320x240|480x640|640x480", 0, false},
     {"media", "photo_quality", "Фото: качество JPEG", "0",
@@ -167,7 +169,7 @@ bool settingIsToggle(const std::string &key) {
                           "cp1251",       "initial_caps", "show_receipts", "save_history",
                           "show_icons",   "show_sender",  "show_time",     "show_newlines",
                           "show_smileys", "full_editor",  "manual_light",  "telegram_on",
-                          "max_on",       "express_on",   "ticker"};
+                          "max_on",       "express_on",   "ticker",        "circle_cover"};
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
         if (key == keys[i])
             return true;
@@ -208,6 +210,8 @@ bool migrateJavaSettings(Settings &s) {
         }
     }
     bool changed = false;
+    if (s.get("circle_size") == "176x144")
+        changed = s.remove("circle_size"); // Unsupported on SAedition. Use default CIF.
     if (s.get("font_size").empty() && !s.get("small_font").empty()) {
         s.setInt("font_size", s.getBool("small_font", false) ? 14 : 16);
         changed = true;

@@ -106,6 +106,18 @@ int main() {
     assert(settingNumber(defaults, "server_history_count") == 10);
     assert(settingNumber(defaults, "history_count") == 200);
     assert(settingFlag(defaults, "save_history") && settingIsToggle("save_history"));
+    assert(settingIsToggle("circle_cover") && !settingFlag(defaults, "circle_cover"));
+    assert(validateSetting(*settingField("circle_cover"), "1", error));
+    assert(!validateSetting(*settingField("circle_cover"), "2", error));
+    assert(settingValue(defaults, "circle_size") == "352x288");
+    assert(validateSetting(*settingField("circle_size"), "320x240", error));
+    assert(!validateSetting(*settingField("circle_size"), "176x144", error));
+    Settings oldCamera;
+    oldCamera.set("java_ui_version", "1");
+    oldCamera.set("circle_size", "176x144");
+    assert(migrateJavaSettings(oldCamera) && settingValue(oldCamera, "circle_size") == "352x288");
+    oldCamera.set("circle_size", "320x240");
+    assert(!migrateJavaSettings(oldCamera) && settingValue(oldCamera, "circle_size") == "320x240");
     assert(std::string(settingField("save_history")->section) == "interface");
     Settings disabled;
     disabled.setInt("history_count", 0);

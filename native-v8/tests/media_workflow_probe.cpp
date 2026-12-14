@@ -3,8 +3,13 @@
 #define FEAT_KEYPAD_SUPPORT
 #include "application.h"
 #include <qtimer.h>
+#include <qdialog.h>
+#include <dlfcn.h>
 #define private public
 #include "media.h"
+#include "capture.h"
+#include "camera_ui_v8.h"
+#include "camera_cover.h"
 #undef private
 #include "window.h"
 #include "storage.h"
@@ -130,9 +135,42 @@ class UiProbe {
                 "choosing a real file row sends immediately without a review window");
     }
 
+    static void coverFlip(Window &window) {
+        Application *app = static_cast<Application *>(qApp);
+        void *library = dlopen("libezxcamera.so.1", RTLD_NOW | RTLD_GLOBAL);
+        QDialog dialog;
+        CameraUiV8 ui(&dialog, library, true);
+        ui.cover_ = new CameraCover(30);
+        require(ui.cover_->load(library), "SAedition camera cover ABI");
+        CaptureController &capture = window.capture_;
+        capture.videoUi_ = &ui;
+        capture.busy_ = true;
+        size_t before = submitted.size();
+        // V8 systemMessage emits exactly these two signals on closing the lid.
+        UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+        app->flipStatusChanged(SYSTEM_FLIP_CLOSE);
+        require(window.cameraOnCover(), "flip redirects the video dialog to the cover");
+        app->askReturnToIdle(-5001);
+        require(window.cameraOnCover() && !capture.cancelled_ && window.isVisible(),
+                "lid idle request preserves the active viewfinder");
+        UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+        app->flipStatusChanged(SYSTEM_FLIP_OPEN);
+        require(!capture.coverActive() && !capture.cancelled_ && before == submitted.size(),
+                "opening releases the cover without cancel or upload");
+        capture.videoUi_ = 0;
+        UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+        app->flipStatusChanged(SYSTEM_FLIP_CLOSE);
+        require(capture.cancelled_ && !capture.coverActive(),
+                "closing still cancels capture with the option off");
+        UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+        app->flipStatusChanged(SYSTEM_FLIP_OPEN);
+        capture.busy_ = capture.cancelled_ = false;
+    }
+
   public:
     static void run(Window &window) {
         window.timer_.stop();
+        coverFlip(window);
         window.silent_ = true;
         window.settings_.setInt("auto_connect", 0);
         window.settings_.setInt("auto_reconnect", 0);

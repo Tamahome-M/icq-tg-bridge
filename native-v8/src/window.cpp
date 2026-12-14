@@ -490,9 +490,13 @@ void Window::flipChanged(bool closed) {
         if (editSecret_)
             editor_->setEchoMode(ZMultiLineEdit::Password);
         closedAt_ = now();
-        if (capture_.busy())
-            capture_.cancel();
+        if (capture_.busy()) {
+            platform_.clearExternalText();
+            if (!capture_.setCoverClosed(true))
+                capture_.cancel();
+        }
     } else {
+        capture_.setCoverClosed(false);
         if (closedAt_ && settingNumber(settings_, "flip_lock_minutes") > 0 &&
             now() - closedAt_ >=
                 (unsigned long)settingNumber(settings_, "flip_lock_minutes") * 60000)

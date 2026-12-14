@@ -6,6 +6,21 @@ void setUiLanguage(const std::string &language) {
     english = language == "en";
 }
 static const char *translations[][2] = {
+    {"Внешний экран", "Outer display"},
+    {"Размер кружка", "Video note size"},
+    {"Кружок", "Video note"},
+    {"Стоп и отправка", "Stop and send"},
+    {"Боковая • Старт", "Side key • Start"},
+    {"Жду кадр…", "Waiting for video…"},
+    {"Центр • Старт", "Center • Start"},
+    {"Нет поддержки экрана V8", "V8 display unavailable"},
+    {"Экран занят", "Outer display busy"},
+    {"Нет связи с экраном", "No display session"},
+    {"Нет кадра камеры", "No camera frame"},
+    {"Экран не подтвердил кадр", "No display reply"},
+    {"Экран закрыт системой", "Display dismissed"},
+    {"Запись не началась", "Recording did not start"},
+    {"Нет видоискателя", "Viewfinder unavailable"},
     {"Поиск сервера", "Resolving server"},
     {"Соединение", "Connecting"},
     {"Соединение TMME", "Connecting TMME"},

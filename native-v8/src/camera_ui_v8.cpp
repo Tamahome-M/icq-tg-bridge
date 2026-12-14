@@ -1,4 +1,6 @@
 #include "camera_ui_v8.h"
+#include "camera_cover.h"
+#include "ui_language.h"
 #include <qapplication.h>
 #include <qdialog.h>
 #include <qevent.h>
@@ -33,7 +35,8 @@ bool fire(int key) {
 CameraUiV8::CameraUiV8(QDialog *dialog, void *library, bool video)
     : QObject(0), dialog_(dialog), video_(video), valid_(false), sendingKey_(false),
       finishing_(false), timer_(0), heldKey_(0), done_(0), cancel_(0), model_(0), modelVtable_(0),
-      dialogVtable_(0) {
+      dialogVtable_(0), videoVtable_(0), originalMode_(-1), requestedMode_(-1), cover_(0),
+      redirectedFlip_(false), startedClosed_(false) {
     if (!dialog || !library || sizeof(void *) != 4)
         return;
     void *create = dlsym(library, "CreateCameraDlg"),
@@ -71,10 +74,119 @@ void CameraUiV8::detach() {
         killTimer(timer_);
     timer_ = heldKey_ = 0;
     pendingInsert_ = 0;
+    if (originalMode_ >= 0) {
+        if (char *mode = videoMode())
+            std::memcpy(mode, &originalMode_, sizeof(originalMode_));
+        originalMode_ = requestedMode_ = -1;
+    }
     valid_ = false;
+    delete cover_;
+    cover_ = 0;
+    if (redirectedFlip_ && qApp && dialog_)
+        connect(qApp, SIGNAL(flipStatusChanged(int)), dialog_, SLOT(flipStatusChanged(int)));
+    redirectedFlip_ = false;
 }
 bool CameraUiV8::valid() const {
     return valid_;
+}
+char *CameraUiV8::videoMode() const {
+    if (!valid_ || !videoVtable_)
+        return 0;
+    char *model = static_cast<char *>(cameraModel());
+    if (!model)
+        return 0;
+    // Embedded CAM_VideoSetup. Use the same selection as the native size
+    // menu, only for this service dialog. The recorder reads it at +0xc8.
+    char *setup = model + 0xa4;
+    void **actual = 0;
+    std::memcpy(&actual, setup, sizeof(actual));
+    return actual == videoVtable_ + 2 ? setup + 0x24 : 0;
+}
+bool CameraUiV8::setVideoSize(void *library, bool compact) {
+    if (!valid_ || !library || !video_ || !dialog_ || dialog_->isVisible())
+        return false;
+    void *limit = dlsym(library, "SetCameraVideoMaxLimitation");
+    videoVtable_ = static_cast<void **>(dlsym(library, "_ZTV14CAM_VideoSetup"));
+    if (!limit || !videoVtable_ || reinterpret_cast<unsigned long>(videoVtable_) -
+            reinterpret_cast<unsigned long>(modelVtable_) != 0x42eaa1a8UL - 0x42ea9d98UL)
+        return false;
+    char *mode = videoMode();
+    if (!mode)
+        return false;
+    // setMaxVideoResolution can lower the index but cannot raise a saved
+    // QVGA selection to CIF. Match the two live recorder entries loaded
+    // from ezx_camera.cfg, which can differ from the library defaults.
+    int sizes[2][2];
+    std::memcpy(sizes, reinterpret_cast<const char *>(videoVtable_) -
+                (0x42eaa1a8UL - 0x42ea94bcUL), sizeof(sizes));
+    const int width = compact ? 320 : 352, height = compact ? 240 : 288;
+    int selected = 0;
+    while (selected < 2 && (sizes[selected][0] != width || sizes[selected][1] != height))
+        ++selected;
+    if (selected == 2)
+        return false;
+    int current;
+    std::memcpy(&current, mode, sizeof(current));
+    if (current < 0 || current > 2)
+        return false;
+    if (originalMode_ < 0)
+        originalMode_ = current;
+    fn<void (*)(void *, int, int)>(limit)(static_cast<QDialog *>(dialog_), width, height);
+    requestedMode_ = selected;
+    std::memcpy(mode, &requestedMode_, sizeof(requestedMode_));
+    return true;
+}
+bool CameraUiV8::enableCover(void *library, int seconds) {
+    if (!valid_ || !dialog_ || !video_ || cover_)
+        return false;
+    CameraCover *cover = new CameraCover(seconds);
+    // This exact dialog's stock slot pauses the recorder on close. Platform
+    // still receives every flip, as do all other firmware clients.
+    if (!cover->load(library) ||
+        !disconnect(qApp, SIGNAL(flipStatusChanged(int)), dialog_, SLOT(flipStatusChanged(int)))) {
+        delete cover;
+        return false;
+    }
+    redirectedFlip_ = true;
+    cover_ = cover;
+    return true;
+}
+bool CameraUiV8::setCoverClosed(bool closed) {
+    if (!cover_)
+        return false;
+    heldKey_ = 0;
+    if (!closed)
+        cover_->close();
+    else if (!finishing_ && !pendingInsert_)
+        return cover_->open();
+    return true;
+}
+bool CameraUiV8::coverActive() const {
+    return cover_ && cover_->active();
+}
+QString CameraUiV8::coverStatus() const {
+    return cover_ ? cover_->status() : QString::fromUtf8("Камера V8  ABI");
+}
+QString CameraUiV8::coverFailure() const {
+    return cover_ ? cover_->failure() : uiText("Нет поддержки экрана V8");
+}
+bool CameraUiV8::pollCover() {
+    if (!cover_ || !dialog_ || finishing_ || pendingInsert_ || sendingKey_)
+        return true;
+    if (!coverActive() && (!dialog_->isVisible() ||
+                           (qApp->activeModalWidget() && qApp->activeModalWidget() != dialog_))) {
+        cover_->close();
+        return true;
+    }
+    if (!cover_->tick(cameraModel(), recording()))
+        return false;
+    if (cover_->takeShutter()) {
+        QWidget *target = viewfinder(dialog_);
+        if (!target)
+            return false;
+        shoot(target);
+    }
+    return true;
 }
 bool CameraUiV8::owns(QObject *object) const {
     QWidget *active = activeView();
@@ -120,15 +232,19 @@ QWidget *CameraUiV8::viewfinder(QObject *object) const {
     delete matches;
     return result;
 }
-bool CameraUiV8::recording() const {
+void *CameraUiV8::cameraModel() const {
     if (!dialog_ || !model_ || !modelVtable_)
-        return false;
+        return 0;
     void *model = model_(reinterpret_cast<char *>(static_cast<QDialog *>(dialog_)) + 208);
     if (!model)
-        return false;
+        return 0;
     void **table = 0;
     std::memcpy(&table, model, sizeof(table));
-    if (table != modelVtable_ + 2)
+    return table == modelVtable_ + 2 ? model : 0;
+}
+bool CameraUiV8::recording() const {
+    void *model = cameraModel();
+    if (!model)
         return false;
     int state = 0;
     std::memcpy(&state, static_cast<char *>(model) + 564, sizeof(state));
@@ -189,6 +305,15 @@ bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
         return false;
     QKeyEvent *key = static_cast<QKeyEvent *>(event);
     const int code = key->key();
+    if (coverActive()) {
+        if (code == KEYCODE_SIDE_SELECT || code == KEYCODE_IMAGING) {
+            if (event->type() == QEvent::KeyPress && !key->isAutoRepeat())
+                cover_->press();
+            return true;
+        }
+        if (fire(code))
+            return true;
+    }
     if (code == KEYCODE_LSK && named(object, "CAM_UI_PhotoInsertView")) {
         if (event->type() == QEvent::KeyPress && !key->isAutoRepeat())
             queueInsert(static_cast<QWidget *>(object));
@@ -217,11 +342,25 @@ bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
     if (!target)
         return false;
     heldKey_ = code;
+    shoot(target);
+    return true;
+}
+void CameraUiV8::shoot(QWidget *target) {
     if (video_ && recording()) {
         // The stock center key pauses. This native slot instead stops and
         // finalizes the clip, exactly like Java's second Fire/5 action.
         invoke(target, "capturePauseLimitedTimeSlot()");
     } else {
+        if (video_) {
+            // The dialog can reload its own saved selection during Show.
+            if (requestedMode_ >= 0) {
+                char *mode = videoMode();
+                if (!mode)
+                    return;
+                std::memcpy(mode, &requestedMode_, sizeof(requestedMode_));
+            }
+            startedClosed_ = coverActive();
+        }
         sendingKey_ = true;
         QKeyEvent press(QEvent::KeyPress, KEYCODE_CENTER_SELECT, 0, 0);
         QKeyEvent release(QEvent::KeyRelease, KEYCODE_CENTER_SELECT, 0, 0);
@@ -229,6 +368,5 @@ bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
         QApplication::sendEvent(target, &release);
         sendingKey_ = false;
     }
-    return true;
 }
 } // namespace tmm
