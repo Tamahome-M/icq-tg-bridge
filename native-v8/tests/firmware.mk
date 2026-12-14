@@ -41,8 +41,8 @@ $(BUILD)/media-start-test: tests/media_start_test.cpp tests/media_test_observer.
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -Wl,--wrap=dlsym $< $(BUILD)/media.o $(BUILD)/moc_media.o $(BUILD)/moc_media_test_observer.o -lezxsound -lqte-mt -ldl -o $@
 $(BUILD)/platform-firmware-test: tests/platform_firmware_test.cpp $(BUILD)/sdk-link/.ready
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -lqte-mt -ldl -o $@
-$(BUILD)/platform-widget-test: tests/platform_widget_test.cpp $(BUILD)/sdk-link/.ready
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< -lezxappbase -lqte-mt -ldl -o $@
+$(BUILD)/platform-widget-test: tests/platform_widget_test.cpp $(BUILD)/external_display.o $(BUILD)/moc_external_display.o $(BUILD)/sdk-link/.ready
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(filter %.o,$^) -lezxappbase -lqte-mt -ldl -o $@
 firmware-check: firmware-tests
 	@test -n "$(TEST_HARDWARE_LIBS)" || { echo 'Set TEST_HARDWARE_LIBS to the emulator-only OTP stub directory; never distribute it'; exit 1; }
 	$(FW_RUN) $(BUILD)/qt-object-test

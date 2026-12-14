@@ -36,8 +36,29 @@ static bool swapped, badSize, refuseUpdate;
 // Let the firmware build both real OverlayVF buffer layouts. Only its LCD
 // device is substituted, and these exports are confined to this test ELF.
 static unsigned char lcd[2][frameBytes];
-static int rgbLayer, layerSaved[3];
+static int rgbLayer, layerSaved[5];
+static int *activeLayer;
+static int hiddenLayers, restoredLayers;
+extern "C" void _ZN9QLCDLayer7disableEv(char *layer) {
+    assert(layer == reinterpret_cast<char *>(activeLayer) && layer[13] && layer[14]);
+    layer[13] = layer[14] = 0;
+    ++hiddenLayers;
+}
+extern "C" void _ZN9QLCDLayer6enableEv(char *layer) {
+    assert(layer == reinterpret_cast<char *>(activeLayer) && !layer[13]);
+    layer[13] = 1;
+    ++restoredLayers;
+}
+extern "C" void _ZN9QLCDLayer18enableDoubleBufferEv(char *layer) {
+    assert(layer == reinterpret_cast<char *>(activeLayer) && layer[13]);
+    layer[14] = 1;
+}
 extern "C" int _ZN9QLCDLayer4openEv(int *layer) {
+    activeLayer = layer;
+    layerSaved[3] = layer[1];
+    layerSaved[4] = layer[3];
+    layer[1] = backing;
+    layer[3] = 0x010101;
     layerSaved[0] = layer[7];
     layerSaved[1] = layer[8];
     layerSaved[2] = layer[11];
@@ -51,6 +72,9 @@ extern "C" unsigned char *_ZN9QLCDLayer4backEv(void *) { return lcd[1]; }
 extern "C" void _ZN9QLCDLayer4flipEv(void *) {}
 extern "C" void _ZN9QLCDLayer11resetRegionEiiii(void *, int, int, int, int) {}
 extern "C" void _ZN9QLCDLayer5closeEv(int *layer) {
+    activeLayer = 0;
+    layer[1] = layerSaved[3];
+    layer[3] = layerSaved[4];
     layer[7] = layerSaved[0];
     layer[8] = layerSaved[1];
     layer[11] = layerSaved[2];
@@ -278,6 +302,15 @@ void openLidTest(void *lib, tmm::CameraUiV8 &ui, QDialog &dialog) {
         fprintf(stderr, "OPEN LID %s\n", ui.coverStatus().utf8().data());
         assert(ui.coverStatus().contains(rgbLayer ? "overlay 6a 224x268" : "overlay ce 224x268"));
         assert(ui.coverStatus().contains("fb2=ok") && updates == 1);
+        assert(ui.cover_->outerOnly() && activeLayer && activeLayer[3] == 1);
+        assert(hiddenLayers == rgbLayer + 1);
+        ui.cover_->syncOverlay(model.bytes);
+        assert(hiddenLayers == rgbLayer + 1); // One disable per enabled overlay.
+        if (!rgbLayer) {
+            ui.cover_->panelFailed_ = true;
+            ui.cover_->syncOverlay(model.bytes);
+            assert(!ui.cover_->outerOnly() && restoredLayers == 1 && activeLayer[3] == 0x010101);
+        }
         assert(ui.cover_->frame_.scanLine(52)[12 * 3] == 255);
         if (rgbLayer)
             saveSurface(ui.cover_->frame_, "/state/open.rgba6666");
@@ -305,6 +338,13 @@ void openLidTest(void *lib, tmm::CameraUiV8 &ui, QDialog &dialog) {
 }
 // Stock firmware VF producer and a second consumer of the named surface.
 // The radio, sensor, encoder and openwindow process are not emulated.
+class FinderWidget : public QWidget {
+  public:
+    int paints;
+    explicit FinderWidget(QWidget *parent) : QWidget(parent), paints(0) {}
+    const char *className() const { return "CAM_UI_VFWidget"; }
+    void paintEvent(QPaintEvent *) { ++paints; }
+};
 void coverTest(void *lib, void **modelTable) {
     FixtureDialog dialog;
     VideoView view(&dialog);
@@ -318,6 +358,10 @@ void coverTest(void *lib, void **modelTable) {
     void *framePointer = frame;
     memcpy(reinterpret_cast<char *>(&dialog) + 264, &framePointer, 4);
     assert(ui.viewfinder(&dialog) == &view);
+    FinderWidget finder(&view), unrelated(0);
+    QPaintEvent paint(finder.rect());
+    QApplication::sendEvent(&finder, &paint);
+    assert(finder.paints == 1); // Standard inner VF with the preference off.
     assert(nativeMeta(lib, "_ZTV10CAM_UI_Dlg")->slot("flipStatusChanged(int)", true));
     ui.cover_ = new tmm::CameraCover(30);
     tmm::CameraCover &cover = *ui.cover_;
@@ -501,6 +545,14 @@ void coverTest(void *lib, void **modelTable) {
     cover.elapsed_ = QTime::currentTime().addSecs(-8);
     assert(ui.pollCover() && !ui.coverActive() && ui.recording() && updates == 1);
     assert(!cover.panelFailed_ && ui.coverStatus().contains("fb2=ok"));
+    const int before = finder.paints;
+    QApplication::sendEvent(&finder, &paint);
+    QApplication::sendEvent(&unrelated, &paint);
+    assert(finder.paints == before && unrelated.paints == 1 && ui.recording());
+    cover.panelFailed_ = true;
+    QApplication::sendEvent(&finder, &paint);
+    assert(finder.paints == before + 1);
+    cover.panelFailed_ = false;
     assert(fb[prefix - 1] == 0x77 && fb[prefix + frameBytes] == 0x77);
     assert(fb[prefix + 720 * 267 + 227 * 3] == 239);
     assert(fb[prefix + 720 * 267 + 227 * 3 + 1] == 40);
@@ -613,6 +665,7 @@ int main(int argc, char **argv) {
     UTIL_SetKeypadLockStatus(false);
     void *library = dlopen("libezxcamera.so.1", RTLD_NOW | RTLD_GLOBAL);
     assert(library && sizeof(void *) == 4);
+    assert(!strcmp(nativeMeta(library, "_ZTV15CAM_UI_VFWidget")->className(), "CAM_UI_VFWidget"));
     QMetaObject *videoMeta = nativeMeta(library, "_ZTV26CAM_UI_VideoViewfinderView");
     assert(!strcmp(videoMeta->className(), "CAM_UI_VideoViewfinderView"));
     QMetaData *stop = videoMeta->slot("capturePauseLimitedTimeSlot()", true);

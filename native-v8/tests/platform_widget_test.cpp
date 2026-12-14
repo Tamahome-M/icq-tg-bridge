@@ -2,7 +2,14 @@
 #include "zapplication_v8.h"
 #include <ZKeyDef.h>
 #include <qtimer.h>
+#include <RES_ICON_Reader.h>
+#include <qpixmap.h>
 #include <qwidget.h>
+#include <qdatastream.h>
+#include <qbuffer.h>
+#define private public
+#include "external_display.h"
+#undef private
 #include <dlfcn.h>
 #include <cassert>
 #include <cstdlib>
@@ -17,11 +24,50 @@ template <class T> T fn(void *p) {
     std::memcpy(&f, &p, sizeof(f));
     return f;
 }
+// Read back the last InfoData held by the real SAedition InfoClient.
+static void checkCard(tmm::ExternalDisplay &display, const QString &expected) {
+    QByteArray payload;
+    QDataStream out(payload, IO_WriteOnly);
+    void *info = reinterpret_cast<char *>(display.client_) + 52;
+    fn<QDataStream &(*)(QDataStream &, const void *)>(
+        dlsym(display.library_, "_ZN3CLIlsER11QDataStreamRKNS_8InfoDataE"))(out, info);
+    QDataStream in(payload, IO_ReadOnly);
+    QString title, text, left, right, image;
+    Q_INT8 buttons;
+    Q_INT32 id;
+    in >> title >> text >> buttons >> id >> left >> right >> image;
+    assert(title == "Chat" && text == expected && !buttons && image == "msg_pop");
+}
+static void checkNotification() {
+    tmm::ExternalDisplay display;
+    assert(display.showText("Chat", "1", 10));
+    assert(display.showText("Chat", "2", 10));
+    display.sessionReady();
+    checkCard(display, "2");
+    assert(!display.refresh_.isActive());
+    assert(display.showText("Chat", "3", 10));
+    assert(display.showText("Chat", "4", 10));
+    assert(display.refresh_.isActive());
+    checkCard(display, "2");
+    display.refresh_.stop();
+    display.publish();
+    checkCard(display, "4");
+    assert(display.showText("Chat", "5", 10));
+    display.clear();
+    assert(!display.client_ && !display.refresh_.isActive() && !display.lifetime_.isActive());
+    assert(display.title_.isEmpty() && display.text_.isEmpty());
+    fprintf(stderr, "OUTER PASS: native envelope, latest count, session cleanup\n");
+}
 int main(int argc, char **argv) {
+    if (!getenv("V8_QWS_LOCAL_ONLY"))
+        return 3;
     ZApplication app(argc, argv, QApplication::GuiServer);
     UTIL_SetPowerOnHandleStatus(10);
     UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
     UTIL_SetKeypadLockStatus(false);
+    RES_ICON_Reader reader;
+    assert(!reader.getIcon("msg_pop", true).isNull());
+    checkNotification();
     QWidget window;
     window.resize(240, 320);
     app.setMainWidget(&window);

@@ -24,8 +24,7 @@ class ExternalDisplay : public QObject {
     void *library_;
     QObject *client_;
     QString title_, text_;
-    QTimer lifetime_, retry_;
-    int attempts_;
+    QTimer lifetime_, refresh_;
     bool ready_;
 };
 } // namespace tmm

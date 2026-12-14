@@ -33,6 +33,14 @@ struct NotificationCall {
     NotificationCall(const QString &f, int v, int b) : file(f), volume(v), vibration(b) {}
 };
 static std::vector<NotificationCall> notifications;
+static QString coverTitle, coverBody;
+static int coverCalls;
+extern "C" void __wrap__ZN3tmm8Platform12externalTextERK7QStringS3_i(
+    tmm::Platform *, const QString &title, const QString &text, int) {
+    coverTitle = title;
+    coverBody = text;
+    ++coverCalls;
+}
 extern "C" void __wrap__ZN3tmm8Platform13notifyMessageERK7QStringii(tmm::Platform *,
                                                                     const QString &file, int volume,
                                                                     int vibration) {
@@ -552,6 +560,55 @@ class UiProbe {
                     notifications.back().file == "sounds/message.mp3" &&
                     notifications.back().volume == 70,
                 "closed flip uses the locked notification profile");
+        require(coverTitle == "TeleMotoMax" && !coverBody.contains(w.name(id)),
+                "explicit legacy count-only setting hides names");
+        const unsigned savedCount = w.chats_[id].unread;
+        w.settings_.remove("external_preview");
+        w.chats_[id].unread = 1;
+        MessageRecord group = m;
+        group.senderName = "Anna";
+        group.text = "  Hello\n  from   V8  ";
+        w.notify(group);
+        require(coverTitle == w.name(id) &&
+                    coverBody == QString::fromUtf8("1 новое сообщение\nAnna"),
+                "default outer card shows chat, count and author without message text");
+        w.chats_[id].unread = 22;
+        w.notify(group);
+        require(coverBody == QString::fromUtf8("22 новых сообщения\nAnna") &&
+                    notifications.size() == before + 3,
+                "burst refreshes per-chat count without extra sound");
+        w.settings_.set("external_preview", "1");
+        w.chats_[id].unread = 11;
+        w.notify(group);
+        require(coverBody == QString::fromUtf8("11 новых сообщений\nAnna\nHello from V8"),
+                "text mode normalizes newlines and handles 11");
+        setUiLanguage("en");
+        w.chats_[id].unread = 21;
+        group.text = std::string(80, 'x');
+        w.notify(group);
+        require(coverBody == QString("21 new messages\nAnna\n") +
+                                 QString::fromLatin1(std::string(61, 'x').c_str()) + "...",
+                "long preview fits and English plural differs from Russian");
+        setUiLanguage("ru");
+        w.chats_[id].unread = 11;
+        group.kind = 2;
+        group.text = group.url = "https://example.invalid/private";
+        w.notify(group);
+        require(coverBody.contains(QString::fromUtf8("[видео]")) && !coverBody.contains("private"),
+                "attachment preview does not disclose a bridge link");
+        w.locked_ = true;
+        w.notify(group);
+        require(coverTitle == "TeleMotoMax" && !coverBody.contains("Anna") &&
+                    !coverBody.contains("[") && coverBody == QString::number(w.unread()) +
+                                                           QString::fromUtf8(" новых сообщений"),
+                "PIN lock permits only the aggregate unread count");
+        w.locked_ = false;
+        const int published = coverCalls;
+        w.settings_.set("external_preview", "3");
+        w.notify(group);
+        require(coverCalls == published, "disabled card stays hidden");
+        w.settings_.set("external_preview", "0");
+        w.chats_[id].unread = savedCount;
         w.closed_ = false;
         w.lastAlert_ = 0;
         m.silent = true;

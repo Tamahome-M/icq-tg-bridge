@@ -673,6 +673,26 @@ class UiProbe {
         reset(w);
         w.settingsMenu();
         menu(w, settings, COUNT(settings), "settings top-level labels/order match Java V8");
+        choose(w, "settings:notifications");
+        choose(w, "field:external_preview");
+        require(index(w, "set:external_preview:2") == w.view().selected &&
+                    index(w, "set:external_preview:1") >= 0 &&
+                    index(w, "set:external_preview:0") >= 0 &&
+                    index(w, "set:external_preview:3") >= 0,
+                "outer notification modes default to name and count");
+        choose(w, "set:external_preview:1");
+        w.key(KEYCODE_LSK);
+        require(settingValue(w.settings_, "external_preview") == "2",
+                "Back discards changes to message privacy");
+        w.showSettings("notifications");
+        choose(w, "field:external_preview");
+        choose(w, "set:external_preview:0");
+        w.key(KEYCODE_RSK);
+        Settings notificationReload;
+        std::string notificationError;
+        require(notificationReload.load(w.settings_.path(), notificationError) &&
+                    settingValue(notificationReload, "external_preview") == "0",
+                "Save persists the count-only preference");
         choose(w, "settings:camera");
         require(w.view().context == "camera" && index(w, "field:circle_cover") == 2 &&
                     !settingFlag(w.settings_, "circle_cover"),

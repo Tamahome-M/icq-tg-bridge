@@ -51,7 +51,7 @@ void fieldRow(View &v, const Settings &s, const SettingField &f, const std::stri
               const QString &label = QString::null) {
     const std::string value = settingValue(s, key);
     QString display = f.secret ? QString::fromLatin1(std::string(value.size(), '*').c_str())
-                               : u(*f.choices ? choiceLabel(f, value) : value);
+                               : *f.choices ? u(choiceLabel(f, value).c_str()) : u(value);
     v.rows.push_back(Row((label.isEmpty() ? u(f.label) : label) + ": " + display, "field:" + key));
 }
 } // namespace
@@ -192,7 +192,7 @@ void Window::chooseSetting(const std::string &key) {
             size_t equal = values[i].find('=');
             const std::string value = values[i].substr(0, equal);
             v.rows.push_back(
-                Row(u(equal == std::string::npos ? value : values[i].substr(equal + 1)),
+                Row(u((equal == std::string::npos ? value : values[i].substr(equal + 1)).c_str()),
                     "set:" + key + ":" + value));
             if (value == current) {
                 v.selected = i;

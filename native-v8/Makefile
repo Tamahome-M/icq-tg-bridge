@@ -79,7 +79,7 @@ UI_TEST_OBJECTS := $(patsubst tests/%.cpp,$(BUILD)/test_%.o,$(UI_TESTS))
 $(BUILD)/test_%.o: tests/%.cpp $(QT_COMPAT) | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/ui-probe: $(UI_TEST_OBJECTS) $(filter-out $(BUILD)/main.o,$(OBJECTS)) $(MOC_OBJECTS) $(BUILD)/sdk-link/.ready Makefile
-	$(CXX) $(LDFLAGS) $(UI_TEST_OBJECTS) $(filter-out $(BUILD)/main.o,$(OBJECTS)) $(MOC_OBJECTS) -Wl,--wrap=_ZN3tmm8Platform13notifyMessageERK7QStringii,--wrap=_ZN8QPainter8fillRectEiiiiRK6QBrush,--wrap=_ZN8QPainter10drawPixmapEiiRK7QPixmapiiii,--wrap=pthread_create,--wrap=pthread_join,--wrap=connect,--wrap=dlsym -lezxsound -lqte-mt -lezxappbase -lezxpm -lm -ldl -lpthread -lrt -lresolv -o $@
+	$(CXX) $(LDFLAGS) $(UI_TEST_OBJECTS) $(filter-out $(BUILD)/main.o,$(OBJECTS)) $(MOC_OBJECTS) -Wl,--wrap=_ZN3tmm8Platform13notifyMessageERK7QStringii,--wrap=_ZN3tmm8Platform12externalTextERK7QStringS3_i,--wrap=_ZN8QPainter8fillRectEiiiiRK6QBrush,--wrap=_ZN8QPainter10drawPixmapEiiRK7QPixmapiiii,--wrap=pthread_create,--wrap=pthread_join,--wrap=connect,--wrap=dlsym -lezxsound -lqte-mt -lezxappbase -lezxpm -lm -ldl -lpthread -lrt -lresolv -o $@
 # Strip the old compiler's random local symbol names so the installer
 # reproduces across clean checkouts.
 $(BUILD)/tmm-helper: tools/bluetooth/helper.cpp $(BUILD)/sdk-link/.ready | $(BUILD)

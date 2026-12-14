@@ -39,6 +39,7 @@ class CameraUiV8 : public QObject {
     void queueInsert(QWidget *);
     QGuardedPtr<QDialog> dialog_;
     QGuardedPtr<QWidget> pendingInsert_;
+    QGuardedPtr<QWidget> innerFinder_;
     bool video_, valid_, sendingKey_, finishing_;
     int timer_, heldKey_;
     void (*done_)(void *);

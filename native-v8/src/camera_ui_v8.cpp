@@ -7,6 +7,7 @@
 #include <qmetaobject.h>
 #include <qobjectlist.h>
 #include <qwidget.h>
+#include <qpainter.h>
 #include <ZKeyDef.h>
 #include <dlfcn.h>
 #include <cstring>
@@ -185,8 +186,11 @@ bool CameraUiV8::pollCover() {
         return true;
     }
     void *model = cameraModel();
+    const bool hidden = cover_->outerOnly();
     if (!cover_->tick(model, isRecording(model)))
         return false;
+    if (innerFinder_ && hidden != cover_->outerOnly())
+        innerFinder_->update();
     if (cover_->takeShutter()) {
         QWidget *target = viewfinder(dialog_);
         if (!target)
@@ -293,6 +297,20 @@ void CameraUiV8::timerEvent(QTimerEvent *event) {
 bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
     if (!valid_ || !dialog_ || sendingKey_ || finishing_)
         return false;
+    // Replace only this video dialog's live VF, leaving the control widgets,
+    // confirmation screen, and all other cameras alone.
+    if (cover_ && !pendingInsert_ && event->type() == QEvent::Paint &&
+        named(object, "CAM_UI_VFWidget") && owns(object) && viewfinder(object)) {
+        QWidget *finder = static_cast<QWidget *>(object);
+        innerFinder_ = finder;
+        if (cover_->outerOnly()) {
+            QPainter p(finder);
+            p.fillRect(finder->rect(), Qt::black);
+            p.setPen(Qt::white);
+            p.drawText(finder->rect(), Qt::AlignCenter, uiText("Внешний экран"));
+            return true;
+        }
+    }
     if (event->type() == QEvent::Show && resultView(object, video_)) {
         // showFrame may publish its current-frame pointer after Show. Resolve
         // ownership in the queued callback, once the native transition ends.

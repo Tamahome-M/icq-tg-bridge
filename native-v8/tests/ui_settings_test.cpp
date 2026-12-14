@@ -5,6 +5,17 @@ using namespace tmm;
 int main() {
     Settings s;
     std::string error;
+    const SettingField *preview = settingField("external_preview");
+    assert(preview && std::string(preview->section) == "notifications");
+    assert(!settingIsToggle(preview->key) && settingValue(s, preview->key) == "2");
+    for (int i = 0; i <= 3; ++i) {
+        Settings saved;
+        saved.setInt(preview->key, i);
+        migrateJavaSettings(saved);
+        assert(settingNumber(saved, preview->key) == i);
+        assert(validateSetting(*preview, settingValue(saved, preview->key), error));
+    }
+    assert(!validateSetting(*preview, "4", error));
     assert(!validateNetworkSettings(s, error));
     s.set("host", "bridge.example");
     assert(validateNetworkSettings(s, error)); // Auto may use an existing system route.

@@ -738,10 +738,58 @@ void Window::incoming(const MessageRecord &m) {
     trimChats();
     update();
 }
+static QString coverLine(const QString &value, unsigned limit) {
+    const QString line = value.simplifyWhiteSpace();
+    return line.length() <= limit ? line : line.left(limit - 3) + "...";
+}
+static QString coverCount(unsigned count) {
+    if (count == 1)
+        return u("1 новое сообщение");
+    unsigned last = count % 10;
+    if (count % 100 >= 11 && count % 100 <= 14)
+        last = 0;
+    const char *label = last == 1 ? "новое сообщение"
+                        : last >= 2 && last <= 4 ? "новых сообщения"
+                                                 : "новых сообщений";
+    return QString::number(count) + " " + u(label);
+}
+static QString attachmentLabel(const MessageRecord &m) {
+    return u(m.kind == 1   ? "[фото]"
+             : m.kind == 2 ? "[видео]"
+             : m.kind == 3 ? "[голосовое]"
+             : m.music     ? "[аудио]"
+                           : "[файл]");
+}
 void Window::notify(const MessageRecord &m) {
     if (m.silent || std::find(quiet_.begin(), quiet_.end(), m.uin) != quiet_.end() || silent_ ||
         now() - startedAt_ < 60000)
         return;
+    // Update the card even when a burst shares a single sound/vibration.
+    if (closed_ && !capture_.coverActive()) {
+        const std::string mode = settingValue(settings_, "external_preview");
+        if (mode != "3") {
+            const bool named = !locked_ && (mode == "1" || mode == "2");
+            QString title = "TeleMotoMax";
+            QString body = coverCount(named ? chats_[m.uin].unread : unread());
+            if (named) {
+                QString chat = name(m.uin).simplifyWhiteSpace();
+                const QString sender = u(m.senderName).simplifyWhiteSpace();
+                if ((chat.isEmpty() || chat == QString::number(m.uin)) && !sender.isEmpty())
+                    chat = sender;
+                if (!chat.isEmpty())
+                    title = coverLine(chat, 22);
+                if (!sender.isEmpty() && sender != chat)
+                    body += "\n" + coverLine(sender, 22);
+                if (mode == "1") {
+                    // Attachment text can include a private bridge link.
+                    const QString text = m.kind ? attachmentLabel(m) : coverLine(u(m.text), 64);
+                    if (!text.isEmpty())
+                        body += "\n" + text;
+                }
+            }
+            platform_.externalText(title, body);
+        }
+    }
     unsigned long ms = now();
     if (lastAlert_ && ms - lastAlert_ < 1500)
         return;
@@ -758,12 +806,6 @@ void Window::notify(const MessageRecord &m) {
     platform_.notifyMessage(sound.empty() ? QString::null
                                           : u(sound == "tone" ? sound : "sounds/" + sound),
                             volume, vibration);
-    if (closed_ && !capture_.coverActive()) {
-        bool preview = settingFlag(settings_, "external_preview") && !locked_;
-        platform_.externalText(preview ? name(m.uin) : u("TeleMotoMax"),
-                               preview ? u(m.text)
-                                       : QString::number(unread()) + u(" новых сообщений"));
-    }
     if (settingFlag(settings_, "ticker") && !locked_) {
         ticker_ = name(m.uin) + ": " + u(m.text);
         tickerUntil_ = ms + 5000;
@@ -930,11 +972,7 @@ QString Window::messageText(const MessageRecord &m) const {
     }
     if (m.kind && !(m.kind == 2 && display.find("[видео]") != std::string::npos) &&
         !(m.music && display.find("[аудио") != std::string::npos))
-        text += "\n" + u(m.kind == 1   ? "[фото]"
-                         : m.kind == 2 ? "[видео]"
-                         : m.kind == 3 ? "[голосовое]"
-                         : m.music     ? "[аудио]"
-                                       : "[файл]");
+        text += "\n" + attachmentLabel(m);
     return text;
 }
 void Window::openChat(uint32_t id, bool preload) {
