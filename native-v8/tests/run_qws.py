@@ -65,9 +65,9 @@ def main():
                     os.unlink(temporary)
     for option in ("firmware", "resources", "language", "setup", "hardware_stubs", "qemu"):
         os.environ["V8_QWS_" + option.upper()] = str(getattr(args, option))
-    if args.program == "/work/java-ui-probe":
+    if Path(args.program).name in ("java-ui-probe", "platform-widget-test"):
         # The handset launcher sources ezxenv.sh, including $QTDIR/lib. Use
-        # that firmware path for the real phone and address-book entry points.
+        # that firmware path for the phone, address book and cover display.
         paths = os.environ.get("V8_QWS_INPUT_LIBS", "").split(":")
         paths.extend(("/test-hardware", "/usr/lib/ezx/lib"))
         os.environ["V8_QWS_INPUT_LIBS"] = ":".join(dict.fromkeys(filter(None, paths)))

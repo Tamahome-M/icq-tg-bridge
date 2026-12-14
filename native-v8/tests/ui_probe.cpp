@@ -33,6 +33,14 @@ struct NotificationCall {
     NotificationCall(const QString &f, int v, int b) : file(f), volume(v), vibration(b) {}
 };
 static std::vector<NotificationCall> notifications;
+static QString coverTitle, coverBody;
+static int coverCalls;
+extern "C" void __wrap__ZN3tmm8Platform12externalTextERK7QStringS3_i(
+    tmm::Platform *, const QString &title, const QString &text, int) {
+    coverTitle = title;
+    coverBody = text;
+    ++coverCalls;
+}
 extern "C" void __wrap__ZN3tmm8Platform13notifyMessageERK7QStringii(tmm::Platform *,
                                                                     const QString &file, int volume,
                                                                     int vibration) {
@@ -498,6 +506,23 @@ class UiProbe {
         checkPaint(w, "contacts");
     }
     static void notificationPolicy(Window &w, uint32_t id) {
+        // Exercise both Qt connections without touching the speaker. The
+        // missing-finish timer itself is exercised by media-start-test.
+        QObject *sound = w.platform_.child(0, "tmm::MediaController");
+        // Do not pump unrelated roster/visibility events mid-scenario.
+        struct Pulse : public QTimer {
+            void fire() { emit timeout(); }
+        } pulse;
+        require(sound && QObject::connect(&pulse, SIGNAL(timeout()), sound,
+                                         SIGNAL(notificationTimedOut())),
+                "found platform notification controller");
+        const QString notice = w.notice_;
+        const size_t logged = w.log_.size();
+        pulse.fire();
+        require(w.log_.size() == logged + 1 &&
+                    w.log_.back().find("Звук уведомления остановлен") != std::string::npos &&
+                    w.notice_ == notice,
+                "notification timeout reaches the connection log without a popup");
         MessageRecord m = message(id, 300, false);
         size_t before = notifications.size();
         struct timespec stamp;
@@ -535,6 +560,95 @@ class UiProbe {
                     notifications.back().file == "sounds/message.mp3" &&
                     notifications.back().volume == 70,
                 "closed flip uses the locked notification profile");
+        require(coverTitle == "TeleMotoMax" && !coverBody.contains(w.name(id)),
+                "explicit legacy count-only setting hides names");
+        const unsigned savedCount = w.chats_[id].unread;
+        w.settings_.remove("external_preview");
+        w.chats_[id].unread = 1;
+        const QString chat = w.name(id);
+        const QString count = QString::fromUtf8("1 новое сообщение");
+        MessageRecord direct = m;
+        direct.senderName.clear();
+        direct.text = "Private message";
+        w.notify(direct);
+        require(!chat.isEmpty() && coverBody == chat + "\n" + count,
+                "envelope body includes direct contact even without a sender field or visible title");
+        direct.senderName = chat.utf8().data();
+        w.notify(direct);
+        require(coverBody == chat + "\n" + count, "direct contact is shown only once");
+        direct.uin = 9876543;
+        direct.senderName = "  Мария  ";
+        w.chats_[direct.uin].unread = 1;
+        w.notify(direct);
+        require(coverBody == QString::fromUtf8("Мария\n1 новое сообщение"),
+                "a supplied sender replaces the unresolved numeric ID");
+        w.chats_.erase(direct.uin);
+        const QString names = "Anna\n" + chat + "\n";
+        MessageRecord group = m;
+        group.senderName = "Anna";
+        group.text = "  Hello\n  from   V8  ";
+        w.notify(group);
+        require(coverTitle == "TeleMotoMax" && coverBody == names + count,
+                "default outer card shows chat, count and author without message text");
+        w.chats_[id].unread = 22;
+        w.notify(group);
+        require(coverBody == names + QString::fromUtf8("22 новых сообщения") &&
+                    notifications.size() == before + 3,
+                "burst refreshes per-chat count without extra sound");
+        w.settings_.set("external_preview", "1");
+        w.chats_[id].unread = 11;
+        w.notify(group);
+        require(coverBody == names + QString::fromUtf8("11 новых сообщений\nHello from V8"),
+                "text mode normalizes newlines and handles 11");
+        setUiLanguage("en");
+        w.chats_[id].unread = 21;
+        group.text = std::string(80, 'x');
+        w.notify(group);
+        require(coverBody == names + "21 new messages\n" +
+                                 QString::fromLatin1(std::string(61, 'x').c_str()) + "...",
+                "long preview fits and English plural differs from Russian");
+        setUiLanguage("ru");
+        w.chats_[id].unread = 11;
+        group.kind = 2;
+        group.text = group.url = "https://example.invalid/private";
+        w.notify(group);
+        require(coverBody.contains(QString::fromUtf8("[видео]")) && !coverBody.contains("private"),
+                "attachment preview does not disclose a bridge link");
+        w.locked_ = true;
+        w.notify(group);
+        require(coverTitle == "TeleMotoMax" && !coverBody.contains("Anna") &&
+                    !coverBody.contains("[") && coverBody == QString::number(w.unread()) +
+                                                           QString::fromUtf8(" новых сообщений"),
+                "PIN lock permits only the aggregate unread count");
+        const std::string pin = settingValue(w.settings_, "lock_pin");
+        w.settings_.set("lock_pin", "");
+        w.notify(group);
+        require(coverBody == names + QString::fromUtf8("11 новых сообщений"),
+                "keypad lock without PIN keeps names but hides attachments");
+        group.kind = 0;
+        group.text = "Private text";
+        w.notify(group);
+        require(coverBody == names + QString::fromUtf8("11 новых сообщений"),
+                "keypad lock suppresses text even with text previews enabled");
+        w.settings_.set("external_preview", "2");
+        direct.uin = id;
+        direct.senderName.clear();
+        w.notify(direct);
+        require(coverBody == chat + QString::fromUtf8("\n11 новых сообщений"),
+                "default name and count remain after auto-lock without a PIN");
+        w.settings_.set("external_preview", "0");
+        w.notify(group);
+        require(!coverBody.contains(chat) && !coverBody.contains("Anna") &&
+                    !coverBody.contains("Private"),
+                "count-only stays private on keypad lock without a PIN");
+        w.settings_.set("lock_pin", pin);
+        w.locked_ = false;
+        const int published = coverCalls;
+        w.settings_.set("external_preview", "3");
+        w.notify(group);
+        require(coverCalls == published, "disabled card stays hidden");
+        w.settings_.set("external_preview", "0");
+        w.chats_[id].unread = savedCount;
         w.closed_ = false;
         w.lastAlert_ = 0;
         m.silent = true;
@@ -657,7 +771,10 @@ class UiProbe {
         w.tick();
         require(w.isVisible() && w.lightOn_ && w.lastActivity_ != 0,
                 "restoring the dimmed application wakes light and resets idle time");
+        w.noticeUntil_ = w.tickerUntil_ = 0;
         w.hide();
+        require(!w.lightOn_, "background releases the backlight request");
+        require(!w.timer_.isActive(), "hidden window without deadlines stops its clock");
         static_cast<Application *>(qApp)->slotRaise();
         require(w.isVisible() && w.lightOn_,
                 "native application activation restores its main window");
@@ -820,8 +937,14 @@ class UiProbe {
         w.consume(buddyStatus);
         require(w.systemMenu_->revision() == rosterRevision,
                 "unchanged presence reuses the native roster without repaint rebuild");
+        w.hide();
         buddyStatus.status = 0xffffffffU;
         w.consume(buddyStatus);
+        require(w.rosterDirty_ && w.view().rows[1].uin == b.uin,
+                "background presence defers native roster work");
+        w.resume();
+        require(!w.rosterDirty_ && w.view().rows[w.view().selected].uin == b.uin,
+                "foreground flush preserves the selected contact");
         w.view().selected = 0;
         w.update();
         QKeyEvent up(QEvent::KeyPress, KEYCODE_UP, 0, 0);
@@ -932,6 +1055,21 @@ class UiProbe {
         w.back();
         w.edit(QString::fromLatin1("Message"), "message", "Draft survives PIN", a.uin);
         require(w.editor_->text() == "Draft survives PIN", "native editor draft");
+        w.incoming(message(a.uin, 3301, true));
+        require(w.chats_[a.uin].unread == 1, "editor covers incoming message in the same chat");
+        w.minimize();
+        w.incoming(message(a.uin, 3302, true));
+        w.resume();
+        require(w.editor_->isVisible() && w.chats_[a.uin].unread == 2,
+                "raising the editor keeps both unread messages");
+        w.editorMenu();
+        w.incoming(message(a.uin, 3303, true));
+        w.back();
+        require(w.editor_->isVisible() && w.chats_[a.uin].unread == 3,
+                "back from editor popup still covers the chat");
+        w.flipChanged(true);
+        w.flipChanged(false);
+        require(w.chats_[a.uin].unread == 3, "opening lid returns to editor without reading chat");
         QApplication::sendPostedEvents();
         fprintf(stderr, "INPUT layout: visible=%d editor=%d,%d %dx%d indicator=%d,%d %dx%d\n",
                 w.inputIndicator_->isVisible(), w.editor_->x(), w.editor_->y(), w.editor_->width(),
@@ -970,6 +1108,20 @@ class UiProbe {
         w.key(KEYCODE_4);
         require(!w.locked_ && w.editor_->isVisible() && w.editor_->text() == "Draft survives PIN",
                 "PIN restores same editor and draft");
+        require(w.chats_[a.uin].unread == 3, "restoring editor after PIN keeps unread messages");
+        w.finishEdit(false);
+        require(w.chats_[a.uin].unread == 0, "closing editor reveals and reads the chat");
+        w.edit(QString::fromLatin1("Message"), "message", "", a.uin);
+        w.incoming(message(a.uin, 3304, true));
+        w.minimize();
+        w.lock();
+        w.resume();
+        w.unlock();
+        require(w.editor_->isVisible() && w.chats_[a.uin].unread == 1,
+                "locking a hidden window restores the editor before testing chat visibility");
+        w.finishEdit(true);
+        require(w.chats_[a.uin].unread == 0, "confirming editor returns to readable chat");
+        w.edit(QString::fromLatin1("Message"), "message", "Draft survives PIN", a.uin);
         w.finishEdit(false);
         w.settings_.set("lock_pin", "");
         w.lock();

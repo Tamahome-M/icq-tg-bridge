@@ -92,6 +92,9 @@ class Window : public QWidget {
     void saveState();
     void suspend();
     void resume();
+    bool cameraOnCover() const {
+        return closed_ && capture_.coverActive();
+    }
 
   protected:
     void paintEvent(QPaintEvent *);
@@ -99,12 +102,15 @@ class Window : public QWidget {
     void resizeEvent(QResizeEvent *);
     void closeEvent(QCloseEvent *);
     void showEvent(QShowEvent *);
+    void hideEvent(QHideEvent *);
     bool eventFilter(QObject *, QEvent *);
   private slots:
     void eventsReady();
+    void activationReady();
     void tick();
     void flipChanged(bool closed);
     void platformError(const QString &);
+    void notificationTimedOut();
     void captureReady(const QString &, const QString &);
     void captureError(const QString &);
     void captureCancelled();
@@ -127,6 +133,12 @@ class Window : public QWidget {
     MediaCache mediaCache_;
     QSocketNotifier *notifier_;
     QTimer timer_;
+    unsigned long timerDue_;
+    bool rosterDirty_, drainingEvents_;
+    void scheduleTick();
+    void releaseLight();
+    void rosterChanged();
+    void flushRoster();
     ZMultiLineEdit *editor_;
     InputIndicator *inputIndicator_;
     SystemMenu *systemMenu_;
@@ -268,6 +280,7 @@ class Window : public QWidget {
     void hotkey(int);
     void settingsChanged();
     unsigned unread() const;
+    bool chatVisible() const;
     void markVisibleChatRead();
     QString name(uint32_t) const;
     QString status(uint32_t) const;

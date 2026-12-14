@@ -777,6 +777,7 @@ void Window::hotkey(int code) {
     } else if (action == "light") {
         lightOn_ = !lightOn_;
         platform_.setBacklight(lightOn_);
+        scheduleTick();
     } else {
         uint32_t id = view().uin;
         if (view().kind == View::Roster && view().selected < (int)view().rows.size())

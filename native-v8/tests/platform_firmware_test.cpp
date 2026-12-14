@@ -24,12 +24,13 @@ int main() {
     memory[0] = 0x12345678;
     memory[11] = 0x87654321;
     void *data = memory + 1;
-    QString title = QString::fromUtf8("Телеграм"), text = QString::fromUtf8("Новое сообщение"),
+    QString title = "TeleMotoMax",
+            text = QString::fromUtf8("Анна\n2 новых сообщения\nПривет"),
             empty("");
     typedef void (*Ctor)(void *, const QString &, const QString &, unsigned char, const QString &,
                          const QString &, const QString &, int);
     fn<Ctor>(dlsym(lib, "_ZN3CLI8InfoDataC1ERK7QStringS3_hS3_S3_S3_NS_15CLI_INFO_DLG_IDE"))(
-        data, title, text, 0, empty, empty, empty, 18);
+        data, title, text, 0, empty, empty, QString("im_icq_cli4"), 18);
     assert(memory[0] == 0x12345678 && memory[11] == 0x87654321);
     assert(fn<bool (*)(void *)>(dlsym(lib, "_ZNK3CLI8InfoData10validationEv"))(data));
     assert(fn<bool (*)(void *)>(dlsym(lib, "_ZNK3CLI8InfoData16isSupportingTypeEv"))(data));
@@ -43,7 +44,7 @@ int main() {
     Q_INT32 id, progress, percentage;
     in >> a >> b >> buttons >> id >> left >> right >> image >> progress >> percentage;
     assert(a == title && b == text && buttons == 0 && id == 18 && left.isEmpty() &&
-           right.isEmpty() && image.isEmpty() && progress == 0 && percentage == 0);
+           right.isEmpty() && image == "im_icq_cli4" && progress == 0 && percentage == 0);
     fn<void (*)(void *)>(dlsym(lib, "_ZN3CLI8InfoDataD1Ev"))(data);
     assert(memory[0] == 0x12345678 && memory[11] == 0x87654321);
     std::puts("stock V8 InfoData: size, validation, Cyrillic wire payload PASS");

@@ -198,7 +198,8 @@ class VoiceCapture {
     unsigned error_, frames_;
 };
 CaptureController::CaptureController(QObject *p)
-    : QObject(p), window_(0), dialog_(0), busy_(false), cancelled_(false), cameraLibrary_(0),
+    : QObject(p), window_(0), dialog_(0), videoUi_(0), coverFailed_(false), busy_(false),
+      cancelled_(false), cameraLibrary_(0),
       cameraEngineLibrary_(0), voice_(0), size_("480x640"), encoding_("jpeg"), voiceBitrate_(6700),
       duration_(0), videoSeconds_(0) {
     connect(&timer_, SIGNAL(timeout()), this, SLOT(poll()));
@@ -265,8 +266,21 @@ unsigned CaptureController::durationSeconds() const {
 void CaptureController::capturePhoto(const QString &path) {
     camera(path, false, 0);
 }
-void CaptureController::recordVideo(const QString &path, int seconds) {
-    camera(path, true, seconds);
+void CaptureController::recordVideo(const QString &path, int seconds, bool useCover, bool compact) {
+    coverStatus_ = QString::null;
+    camera(path, true, seconds, useCover, compact);
+}
+bool CaptureController::setCoverClosed(bool closed) {
+    if (!videoUi_ || cancelled_)
+        return false;
+    if (!videoUi_->setCoverClosed(closed)) {
+        coverFailed_ = closed;
+        return false;
+    }
+    return true;
+}
+bool CaptureController::coverActive() const {
+    return videoUi_ && videoUi_->coverActive();
 }
 void CaptureController::recordVoice(const QString &path, int seconds) {
     if (busy_) {
@@ -310,6 +324,8 @@ void CaptureController::cancel() {
     if (dialog_ && dialog_->result() == QDialog::Accepted)
         return; // A late AM/background notification cannot discard a saved shot.
     cancelled_ = true;
+    if (videoUi_)
+        videoUi_->setCoverClosed(false);
     if (voice_)
         voice_->stop();
     if (dialog_) {
@@ -339,7 +355,15 @@ void CaptureController::poll() {
         }
         return;
     }
-    if (dialog_ && videoSeconds_) {
+    if (dialog_ && videoSeconds_ && !cancelled_) {
+        if (videoUi_ && !videoUi_->pollCover()) {
+            coverFailed_ = true;
+            cancel();
+            return;
+        }
+        // The side key above can synchronously finalize or cancel a clip.
+        if (cancelled_ || !dialog_ || dialog_->result() == QDialog::Accepted)
+            return;
         // SAedition camera manager is a second base at +208. Its model owns the
         // stock CAM_3GPRecorder at +416 (same path used by the native Record key).
         void *model =
@@ -364,7 +388,8 @@ void CaptureController::poll() {
                 recorder, videoSeconds_);
     }
 }
-void CaptureController::camera(const QString &path, bool video, int seconds) {
+void CaptureController::camera(const QString &path, bool video, int seconds, bool useCover,
+                               bool compact) {
     if (busy_) {
         emit error(QString::fromUtf8("Камера уже открыта"));
         return;
@@ -420,14 +445,9 @@ void CaptureController::camera(const QString &path, bool video, int seconds) {
     fn<void (*)(void *, const char *)>(dlsym(cameraLibrary_, "SetCameraFileName"))(
         dialog_, path.local8Bit().data());
     int x = size_.find('x'), width = size_.left(x).toInt(), height = size_.mid(x + 1).toInt();
-    fn<void (*)(void *, int, int)>(dlsym(cameraLibrary_, video ? "SetCameraVideoMaxLimitation"
-                                                               : "SetCameraPhotoMaxLimitation"))(
-        dialog_, video ? 320 : width, video ? 240 : height);
-    if (video)
-        timer_.start(100);
     CameraUiV8 cameraUi(dialog_, cameraLibrary_, video);
-    if (!cameraUi.valid()) {
-        timer_.stop();
+    if (!cameraUi.valid() || (video && !cameraUi.setVideoSize(cameraLibrary_, compact))) {
+        cameraUi.detach();
         fn<void (*)(void *)>(dlsym(cameraLibrary_, "DestroyCameraDlg"))(dialog_);
         dialog_ = 0;
         busy_ = false;
@@ -437,8 +457,28 @@ void CaptureController::camera(const QString &path, bool video, int seconds) {
         emit error(QString::fromUtf8("Несовместимый интерфейс камеры V8"));
         return;
     }
+    if (video)
+        timer_.start(100);
+    else
+        fn<void (*)(void *, int, int)>(dlsym(cameraLibrary_, "SetCameraPhotoMaxLimitation"))(
+            dialog_, width, height);
+    coverFailed_ = false;
+    if (video && useCover) {
+        videoUi_ = &cameraUi;
+        if (!cameraUi.enableCover(cameraLibrary_, videoSeconds_))
+            std::fprintf(stderr, "Camera: external preview unavailable, using stock controls\n");
+    }
     std::fprintf(stderr, "Camera %s: entering native dialog\n", video ? "video" : "photo");
     int result = dialog_->exec();
+    const bool rotate = cameraUi.startedClosed();
+    QString coverError;
+    if (videoUi_) {
+        coverStatus_ = cameraUi.coverStatus();
+        std::fprintf(stderr, "%s\n", coverStatus_.utf8().data());
+        if (coverFailed_)
+            coverError = cameraUi.coverFailure();
+    }
+    videoUi_ = 0;
     std::fprintf(stderr, "Camera %s: native dialog returned %d, cancelled %d\n",
                  video ? "video" : "photo", result, cancelled_ ? 1 : 0);
     cameraUi.detach();
@@ -456,6 +496,20 @@ void CaptureController::camera(const QString &path, bool video, int seconds) {
     fn<void (*)(void *)>(dlsym(cameraLibrary_, "DestroyCameraDlg"))(completed);
     std::fprintf(stderr, "Camera %s: native dialog destroyed\n", video ? "video" : "photo");
     videoSeconds_ = 0;
+    bool rotationFailed = false;
+    if (ok && video) {
+        unsigned w, h;
+        bool oriented = orientCapturedVideo(staged.local8Bit().data(), rotate, w, h);
+        QString stamp;
+        stamp.sprintf("3GP %ux%u  rot=%s", w, h, rotate ? (oriented ? "180" : "error") : "0");
+        if (w != (compact ? 320u : 352u) || h != (compact ? 240u : 288u))
+            stamp += compact ? "  req=320x240" : "  req=352x288";
+        if (coverStatus_.isEmpty())
+            coverStatus_ = QString::fromUtf8("Камера V8");
+        coverStatus_ += "  " + stamp;
+        rotationFailed = rotate && !oriented;
+        ok = !rotationFailed;
+    }
     if (ok)
         ok = ::rename(staged.local8Bit().data(), path.local8Bit().data()) == 0;
     if (ownsStaged)
@@ -478,7 +532,11 @@ void CaptureController::camera(const QString &path, bool video, int seconds) {
     destination_ = QString::null;
     if (!ok) {
         unlink(path.local8Bit().data());
-        if (!cancelled_ && result == QDialog::Accepted)
+        if (coverFailed_)
+            emit error(coverError);
+        else if (rotationFailed)
+            emit error(QString::fromUtf8("Не удалось повернуть видео. Откройте крышку"));
+        else if (!cancelled_ && result == QDialog::Accepted)
             emit error(QString::fromUtf8("Камера не сохранила файл"));
         else
             emit cancelled();

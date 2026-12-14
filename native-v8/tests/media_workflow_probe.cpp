@@ -3,8 +3,13 @@
 #define FEAT_KEYPAD_SUPPORT
 #include "application.h"
 #include <qtimer.h>
+#include <qdialog.h>
+#include <dlfcn.h>
 #define private public
 #include "media.h"
+#include "capture.h"
+#include "camera_ui_v8.h"
+#include "camera_cover.h"
 #undef private
 #include "window.h"
 #include "storage.h"
@@ -130,9 +135,42 @@ class UiProbe {
                 "choosing a real file row sends immediately without a review window");
     }
 
+    static void coverFlip(Window &window) {
+        Application *app = static_cast<Application *>(qApp);
+        void *library = dlopen("libezxcamera.so.1", RTLD_NOW | RTLD_GLOBAL);
+        QDialog dialog;
+        CameraUiV8 ui(&dialog, library, true);
+        ui.cover_ = new CameraCover(30);
+        require(ui.cover_->load(library), "SAedition camera cover ABI");
+        CaptureController &capture = window.capture_;
+        capture.videoUi_ = &ui;
+        capture.busy_ = true;
+        size_t before = submitted.size();
+        // V8 systemMessage emits exactly these two signals on closing the lid.
+        UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+        app->flipStatusChanged(SYSTEM_FLIP_CLOSE);
+        require(window.cameraOnCover(), "flip redirects the video dialog to the cover");
+        app->askReturnToIdle(-5001);
+        require(window.cameraOnCover() && !capture.cancelled_ && window.isVisible(),
+                "lid idle request preserves the active viewfinder");
+        UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+        app->flipStatusChanged(SYSTEM_FLIP_OPEN);
+        require(!capture.coverActive() && !capture.cancelled_ && before == submitted.size(),
+                "opening releases the cover without cancel or upload");
+        capture.videoUi_ = 0;
+        UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+        app->flipStatusChanged(SYSTEM_FLIP_CLOSE);
+        require(capture.cancelled_ && !capture.coverActive(),
+                "closing still cancels capture with the option off");
+        UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
+        app->flipStatusChanged(SYSTEM_FLIP_OPEN);
+        capture.busy_ = capture.cancelled_ = false;
+    }
+
   public:
     static void run(Window &window) {
         window.timer_.stop();
+        coverFlip(window);
         window.silent_ = true;
         window.settings_.setInt("auto_connect", 0);
         window.settings_.setInt("auto_reconnect", 0);
@@ -214,9 +252,55 @@ class UiProbe {
                 "successful photo ACK retires the owned camera result");
         put("/state/owned-circle.3gp");
         window.captureUin_ = contact.uin;
+        size_t beforeCircle = submitted.size();
+        window.flipChanged(true);
         captured(window, "/state/owned-circle.3gp", "video/3gpp");
-        require(window.outgoingRequest_ && submitted.back().type == Command::UploadVideo,
-                "provided camera result starts circle upload without a review screen");
+        require(!window.outgoingRequest_ && submitted.size() == beforeCircle &&
+                    window.view().kind == View::AttachmentReview &&
+                    window.view().uin == contact.uin && window.view().rows.size() == 3 &&
+                    window.view().rows[window.view().selected].action == "circle-preview",
+                "folded video completion only queues a local review, with safe initial selection");
+        window.key(KEYCODE_SIDE_SELECT);
+        window.activate(window.view().rows[1]);
+        window.flipChanged(false);
+        window.activate(Row(QString::null, "capture-send", contact.uin));
+        window.activate(Row(QString::null, "attachment-pending", contact.uin));
+        window.activate(Row(QString::null, "circle-send", contact.uin + 1));
+        require(!window.outgoingRequest_ && submitted.size() == beforeCircle,
+                "shutter, unfolding, old shortcuts and another recipient cannot confirm");
+        simulateVideo = true;
+        window.key(KEYCODE_CENTER_SELECT);
+        require(window.view().directory == "outgoing-preview" &&
+                    window.playPath_ == "/state/owned-circle.3gp",
+                "Preview plays the local circle");
+        window.mediaFinished();
+        window.key(KEYCODE_CLEAR);
+        simulateVideo = false;
+        require(window.view().kind == View::AttachmentReview &&
+                    submitted.size() == beforeCircle && !access("/state/owned-circle.3gp", F_OK),
+                "closing preview returns to the same unsent recording");
+        window.key(KEYCODE_CLEAR);
+        require(window.view().kind == View::Chat && submitted.size() == beforeCircle &&
+                    access("/state/owned-circle.3gp", F_OK) != 0 && window.capturePath_.empty(),
+                "Back discards only the local recording");
+        put("/state/owned-circle.3gp");
+        window.captureUin_ = contact.uin;
+        captured(window, "/state/owned-circle.3gp", "video/3gpp");
+        window.key(KEYCODE_UP);
+        window.key(KEYCODE_CENTER_SELECT);
+        require(window.view().kind == View::Chat && submitted.size() == beforeCircle &&
+                    access("/state/owned-circle.3gp", F_OK) != 0,
+                "Cancel discards a circle recorded with the lid open");
+        put("/state/owned-circle.3gp");
+        window.captureUin_ = contact.uin;
+        captured(window, "/state/owned-circle.3gp", "video/3gpp");
+        window.key(KEYCODE_DOWN);
+        window.key(KEYCODE_CENTER_SELECT);
+        require(window.outgoingRequest_ && submitted.size() == beforeCircle + 1 &&
+                    submitted.back().type == Command::UploadVideo &&
+                    submitted.back().uin == contact.uin &&
+                    submitted.back().path == "/state/owned-circle.3gp",
+                "only Send submits a single circle to the original chat");
         ack(window, window.outgoingRequest_, false);
         require(window.view().context == "transfer-failed" &&
                     access("/state/owned-circle.3gp", F_OK) == 0,
@@ -529,7 +613,11 @@ class UiProbe {
             received(window, "/state/phone/photo.jpg", "photo", "photo.jpg");
         else if (scene && !strcmp(scene, "voice"))
             window.beginCapture(3, target);
-        else if (scene && !strcmp(scene, "connection")) {
+        else if (scene && !strcmp(scene, "review")) {
+            put("/state/review.3gp");
+            window.captureUin_ = target;
+            captured(window, "/state/review.3gp", "video/3gpp");
+        } else if (scene && !strcmp(scene, "connection")) {
             window.connectionState_ = Event::Connecting;
             window.connectionProgress_ = 65;
             window.connectionStage_ = uiText("Согласование протокола");

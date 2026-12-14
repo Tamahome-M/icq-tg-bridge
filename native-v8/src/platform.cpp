@@ -105,6 +105,7 @@ Platform::Platform(QObject *p)
     connect(qApp, SIGNAL(flipStatusChanged(int)), this, SLOT(lidChanged(int)));
     connect(&vibration_, SIGNAL(timeout()), this, SLOT(endVibration()));
     connect(sound_, SIGNAL(error(const QString &)), this, SIGNAL(error(const QString &)));
+    connect(sound_, SIGNAL(notificationTimedOut()), this, SIGNAL(notificationTimedOut()));
     connect(external_, SIGNAL(error(const QString &)), this, SIGNAL(error(const QString &)));
 }
 Platform::~Platform() {

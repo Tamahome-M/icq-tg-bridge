@@ -177,11 +177,24 @@ bool Window::send(Command c) {
 void Window::eventsReady() {
     std::vector<Event> events;
     client_.drainEvents(events);
+    const bool nested = drainingEvents_;
+    drainingEvents_ = true;
     for (size_t i = 0; i < events.size(); ++i)
         if (events[i].generation == generation_)
             consume(events[i]);
         else if (events[i].type == Event::Media && !events[i].path.empty())
             unlink(events[i].path.c_str());
+    drainingEvents_ = nested;
+    flushRoster();
+}
+void Window::rosterChanged() {
+    rosterDirty_ = true;
+    flushRoster();
+}
+void Window::flushRoster() {
+    if (rosterDirty_ && !drainingEvents_ && !closed_ && isVisible() && !stack_.empty() &&
+        view().kind == View::Roster)
+        rebuildRoster();
 }
 void Window::consume(const Event &e) {
     if (consumeJavaMenu(e))
@@ -189,6 +202,8 @@ void Window::consume(const Event &e) {
     if (e.type == Event::State) {
         unsigned before = connectionState_;
         connectionState_ = e.state;
+        if (before == Event::Connecting || before == Event::Reconnecting)
+            markVisibleChatRead();
         updateSystemStatusIcon();
         if (e.state == Event::Online) {
             connectionErrorShown_ = false;
@@ -223,7 +238,7 @@ void Window::consume(const Event &e) {
                 platform_.notifyDisconnected(settingNumber(settings_, "disconnect_volume"));
         }
         if (view().kind == View::Roster)
-            rebuildRoster();
+            rosterChanged();
         update();
         return;
     }
@@ -283,7 +298,7 @@ void Window::consume(const Event &e) {
         if (!storage_->saveRoster(contacts_, error))
             note(error);
         if (view().kind == View::Roster)
-            rebuildRoster();
+            rosterChanged();
         else if (stoppedTyping)
             update();
         return;
@@ -291,13 +306,15 @@ void Window::consume(const Event &e) {
     if (e.type == Event::Presence) {
         const bool stoppedTyping = !online(e.status) && typingPeers_.erase(e.uin);
         ContactRecord *c = contact(e.uin);
-        if (c) {
+        const bool changed = c && (c->status != e.status ||
+            (!e.contacts.empty() && c->avatarHash != e.contacts[0].avatarHash));
+        if (changed) {
             c->status = e.status;
             if (!e.contacts.empty())
                 c->avatarHash = e.contacts[0].avatarHash;
         }
-        if (view().kind == View::Roster)
-            rebuildRoster();
+        if (changed && view().kind == View::Roster)
+            rosterChanged();
         else if (stoppedTyping)
             update();
         return;
@@ -467,7 +484,7 @@ void Window::consume(const Event &e) {
         pendingUin_.erase(e.requestId);
         mediaRequests_.erase(e.requestId);
         if (view().kind == View::Roster)
-            rebuildRoster();
+            rosterChanged();
         return;
     }
     if (e.type == Event::Progress) {
@@ -706,14 +723,13 @@ void Window::incoming(const MessageRecord &m) {
         target.top = std::max(0, target.top - int(trim));
         rebuildChat(target, false);
     }
-    bool visible =
-        !locked_ && !closed_ && isVisible() && view().kind == View::Chat && view().uin == m.uin;
+    const bool visible = chatVisible() && view().uin == m.uin;
     if (!m.outgoing && !visible)
         ++chat.unread;
     if (!m.outgoing)
         notify(m);
     if (view().kind == View::Roster)
-        rebuildRoster();
+        rosterChanged();
     if (!m.outgoing && !visible) {
         for (size_t i = 0; i < stack_.size(); ++i)
             if (stack_[i].context == "all-chats")
@@ -722,10 +738,62 @@ void Window::incoming(const MessageRecord &m) {
     trimChats();
     update();
 }
+static QString coverLine(const QString &value, unsigned limit) {
+    const QString line = value.simplifyWhiteSpace();
+    return line.length() <= limit ? line : line.left(limit - 3) + "...";
+}
+static QString coverCount(unsigned count) {
+    if (count == 1)
+        return u("1 новое сообщение");
+    unsigned last = count % 10;
+    if (count % 100 >= 11 && count % 100 <= 14)
+        last = 0;
+    const char *label = last == 1 ? "новое сообщение"
+                        : last >= 2 && last <= 4 ? "новых сообщения"
+                                                 : "новых сообщений";
+    return QString::number(count) + " " + u(label);
+}
+static QString attachmentLabel(const MessageRecord &m) {
+    return u(m.kind == 1   ? "[фото]"
+             : m.kind == 2 ? "[видео]"
+             : m.kind == 3 ? "[голосовое]"
+             : m.music     ? "[аудио]"
+                           : "[файл]");
+}
 void Window::notify(const MessageRecord &m) {
     if (m.silent || std::find(quiet_.begin(), quiet_.end(), m.uin) != quiet_.end() || silent_ ||
         now() - startedAt_ < 60000)
         return;
+    // Update the card even when a burst shares a single sound/vibration.
+    if (closed_ && !capture_.coverActive()) {
+        const std::string mode = settingValue(settings_, "external_preview");
+        if (mode != "3") {
+            // The keypad auto-lock also runs with no PIN. Keep names then,
+            // but never show a message or attachment preview while locked.
+            const bool named = (mode == "1" || mode == "2") &&
+                               (!locked_ || settingValue(settings_, "lock_pin").empty());
+            QString body = coverCount(named ? chats_[m.uin].unread : unread());
+            if (named) {
+                // The V8 envelope layout displays InfoData's body. Its title
+                // can be invisible, especially for a one-to-one conversation.
+                QString chat = name(m.uin).simplifyWhiteSpace();
+                const QString sender = u(m.senderName).simplifyWhiteSpace();
+                if ((chat.isEmpty() || chat == QString::number(m.uin)) && !sender.isEmpty())
+                    chat = sender;
+                if (!chat.isEmpty())
+                    body = coverLine(chat, 22) + "\n" + body;
+                if (!sender.isEmpty() && sender != chat)
+                    body = coverLine(sender, 22) + "\n" + body;
+                if (!locked_ && mode == "1") {
+                    // Attachment text can include a private bridge link.
+                    const QString text = m.kind ? attachmentLabel(m) : coverLine(u(m.text), 64);
+                    if (!text.isEmpty())
+                        body += "\n" + text;
+                }
+            }
+            platform_.externalText("TeleMotoMax", body);
+        }
+    }
     unsigned long ms = now();
     if (lastAlert_ && ms - lastAlert_ < 1500)
         return;
@@ -742,15 +810,10 @@ void Window::notify(const MessageRecord &m) {
     platform_.notifyMessage(sound.empty() ? QString::null
                                           : u(sound == "tone" ? sound : "sounds/" + sound),
                             volume, vibration);
-    if (closed_) {
-        bool preview = settingFlag(settings_, "external_preview") && !locked_;
-        platform_.externalText(preview ? name(m.uin) : u("TeleMotoMax"),
-                               preview ? u(m.text)
-                                       : QString::number(unread()) + u(" новых сообщений"));
-    }
     if (settingFlag(settings_, "ticker") && !locked_) {
         ticker_ = name(m.uin) + ": " + u(m.text);
         tickerUntil_ = ms + 5000;
+        scheduleTick();
     }
 }
 static void appendContactRows(View &view, std::vector<size_t> &indices,
@@ -784,6 +847,7 @@ struct RosterMembers {
 void Window::rebuildRoster() {
     if (stack_.empty() || view().kind != View::Roster)
         return;
+    rosterDirty_ = false;
     View &v = view();
     Row old;
     if (v.selected >= 0 && v.selected < (int)v.rows.size())
@@ -912,11 +976,7 @@ QString Window::messageText(const MessageRecord &m) const {
     }
     if (m.kind && !(m.kind == 2 && display.find("[видео]") != std::string::npos) &&
         !(m.music && display.find("[аудио") != std::string::npos))
-        text += "\n" + u(m.kind == 1   ? "[фото]"
-                         : m.kind == 2 ? "[видео]"
-                         : m.kind == 3 ? "[голосовое]"
-                         : m.music     ? "[аудио]"
-                                       : "[файл]");
+        text += "\n" + attachmentLabel(m);
     return text;
 }
 void Window::openChat(uint32_t id, bool preload) {

@@ -22,6 +22,7 @@ class MediaController : public QObject {
     bool active() const;
   signals:
     void finished();
+    void notificationTimedOut();
     void error(const QString &reason);
     void positionChanged(unsigned int elapsed, unsigned int duration);
   private slots:
@@ -29,7 +30,7 @@ class MediaController : public QObject {
     void playbackError(MPError code);
     void unavailable();
     void position(unsigned int elapsed, unsigned int duration);
-    void startupTimeout();
+    void playbackTimeout();
     void dispatch();
     void videoDestroyed();
 
@@ -42,7 +43,7 @@ class MediaController : public QObject {
     QWidget *video_;
     AM_NORMAL_DEV_INTERFACE *device_;
     void **table_;
-    QTimer startup_, completion_;
+    QTimer deadline_, completion_;
     QString pendingError_;
     unsigned elapsed_, duration_;
     int pending_;

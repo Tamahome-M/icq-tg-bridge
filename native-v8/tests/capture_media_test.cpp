@@ -8,6 +8,95 @@ static void put32(FILE *f, unsigned n) {
     for (int i = 3; i >= 0; --i)
         std::fputc((n >> (i * 8)) & 255, f);
 }
+static void box(FILE *f, const char *name, unsigned size) {
+    put32(f, size);
+    assert(std::fwrite(name, 1, 4, f) == 4);
+}
+static void track(FILE *f, const char *type, unsigned version, bool quarter, bool cif = false) {
+    unsigned offset = version ? 52 : 40;
+    const unsigned mediaSize = 28 + (cif ? 68 : 0);
+    box(f, "trak", 8 + 8 + offset + 44 + mediaSize);
+    box(f, "tkhd", 8 + offset + 44);
+    std::fputc(version, f);
+    for (unsigned i = 1; i < offset; ++i)
+        std::fputc(0, f);
+    const unsigned identity[] = {65536, 0, 0, 0, 65536, 0, 0, 0, 0x40000000};
+    const unsigned rotated[] = {0, 65536, 0, 0xffff0000, 0, 0, 288 << 16, 0, 0x40000000};
+    for (int i = 0; i < 9; ++i)
+        put32(f, quarter ? rotated[i] : identity[i]);
+    put32(f, (cif ? 320 : 352) << 16);
+    put32(f, (cif ? 240 : 288) << 16);
+    box(f, "mdia", mediaSize);
+    box(f, "hdlr", 20);
+    put32(f, 0);
+    put32(f, 0);
+    assert(std::fwrite(type, 1, 4, f) == 4);
+    if (cif) {
+        box(f, "minf", 68);
+        box(f, "stbl", 60);
+        box(f, "stsd", 52);
+        put32(f, 0);
+        put32(f, 1);
+        box(f, "s263", 36);
+        for (int i = 0; i < 6; ++i)
+            put32(f, 0);
+        put32(f, (352 << 16) | 288);
+    }
+}
+static unsigned contents(const char *path, unsigned char *out) {
+    FILE *f = std::fopen(path, "rb");
+    assert(f);
+    unsigned size = std::fread(out, 1, 512, f);
+    assert(size < 512 && !std::fclose(f));
+    return size;
+}
+static void orientation(const char *path, unsigned version, bool cif = false) {
+    FILE *f = std::fopen(path, "wb");
+    assert(f);
+    box(f, "mdat", 12);
+    put32(f, 0x10203040);
+    box(f, "moov", 1);
+    put32(f, 0);
+    put32(f, 0); // fill in extended size after both tracks
+    track(f, "soun", 0, false);
+    unsigned pos = std::ftell(f) + 16 + (version ? 52 : 40);
+    track(f, "vide", version, version == 1, cif);
+    unsigned size = std::ftell(f);
+    assert(!std::fseek(f, 24, SEEK_SET));
+    put32(f, size - 12);
+    assert(!std::fclose(f));
+    unsigned char before[512], after[512];
+    assert(contents(path, before) == size);
+    unsigned width = 0, height = 0;
+    assert(tmm::orientCapturedVideo(path, false, width, height));
+    assert(width == 352 && height == 288);
+    assert(contents(path, after) == size && !std::memcmp(before, after, size));
+    assert(tmm::orientCapturedVideo(path, true, width, height));
+    assert(contents(path, after) == size && !std::memcmp(before, after, pos));
+    assert(!std::memcmp(before + pos + 32, after + pos + 32, size - pos - 32));
+    const unsigned char *m = after + pos;
+    if (!version) {
+        assert(m[0] == 255 && m[1] == 255 && m[16] == 255 && m[17] == 255);
+        if (cif)
+            assert(m[24] == 1 && m[25] == 64 && m[28] == 0 && m[29] == 240);
+        else
+            assert(m[24] == 1 && m[25] == 96 && m[28] == 1 && m[29] == 32);
+    } else {
+        assert(m[4] == 255 && m[5] == 255 && m[12] == 0 && m[13] == 1);
+        assert(m[24] == 0 && m[25] == 0 && m[28] == 1 && m[29] == 96);
+    }
+    assert(tmm::orientCapturedVideo(path, true, width, height));
+    assert(contents(path, after) == size && !std::memcmp(before, after, size));
+    f = std::fopen(path, "r+b");
+    assert(f && !std::fseek(f, pos + 8, SEEK_SET));
+    put32(f, 42); // invalid perspective component
+    assert(!std::fclose(f));
+    assert(contents(path, before) == size);
+    assert(!tmm::orientCapturedVideo(path, true, width, height));
+    assert(contents(path, after) == size && !std::memcmp(before, after, size));
+    assert(!truncate(path, size - 1));
+    assert(!tmm::orientCapturedVideo(path, true, width, height));
+}
 static void movie(const char *p, unsigned version, unsigned timescale, unsigned long long duration,
                   bool extended) {
     FILE *f = std::fopen(p, "wb");
@@ -35,7 +124,12 @@ int main(int argc, char **argv) {
     int fd = mkstemp(path);
     assert(fd >= 0);
     close(fd);
+    orientation(path, 0);
+    orientation(path, 1);
+    orientation(path, 0, true); // V8 CIF stream presented at 320x240
     movie(path, 0, 1000, 12345, false);
+    unsigned w, h;
+    assert(!tmm::orientCapturedVideo(path, true, w, h));
     assert(tmm::captureDuration(path) == 13);
     movie(path, 1, 1000, 30000, true);
     assert(tmm::captureDuration(path) == 30);
@@ -57,6 +151,6 @@ int main(int argc, char **argv) {
     if (argc == 2)
         assert(tmm::captureDuration(argv[1]) == 1);
     unlink(path);
-    std::puts("capture duration: mvhd v0/v1/extended, rounding, truncation, invalid AMR PASS");
+    std::puts("capture: duration, AMR, tkhd v0/v1, rotated video, intact audio, bad boxes PASS");
     return 0;
 }

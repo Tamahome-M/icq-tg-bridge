@@ -63,6 +63,8 @@ static const SettingField fields[] = {
     {"camera", "camera_encoding", "Формат снимка", "jpeg", "jpeg=jpeg", 0, false},
     {"camera", "camera_size", "Разрешение", "960x1280",
      "=как решит телефон|176x144|320x240|960x1280|480x640|640x480|240x320|160x120", 0, false},
+    {"camera", "circle_cover", "Внешний экран", "0", "0=Нет|1=Да", 0, false},
+    {"camera", "circle_size", "Размер кружка", "352x288", "352x288|320x240", 0, false},
     {"media", "photo_size", "Фото: размер", "",
      "=как в профиле моста|176x176|176x220|240x320|320x240|480x640|640x480", 0, false},
     {"media", "photo_quality", "Фото: качество JPEG", "0",
@@ -119,6 +121,9 @@ static const SettingField fields[] = {
     {"notifications", "disconnect_sound", "Обрыв связи", "1", "0=Нет|1=Три ноты", 0, false},
     {"notifications", "disconnect_volume", "Громкость", "50", "0|10|20|30|40|50|60|70|80|90|100", 0,
      false},
+    // Preserve explicit 0 (private) and 1 (text) from earlier native installations.
+    {"notifications", "external_preview", "Внешний экран", "2",
+     "2=Имя и количество|1=Имя и текст|0=Только количество|3=Не показывать", 0, false},
     {"notifications", "ticker", "Бегущая строка", "0", "0=Нет|1=Да", 0, false},
     {"timezone", "timezone", "Часовой пояс", "3",
      "-12=GMT-12:00|-11=GMT-11:00|-10=GMT-10:00|-9=GMT-9:00|-8=GMT-8:00|-7=GMT-7:00|-6=GMT-6:00|-5="
@@ -132,8 +137,6 @@ static const SettingField fields[] = {
     {"_native", "history_count", "Локальная история", "200", "", 999, false},
     {"_native", "language", "Язык", "ru", "ru=Русский|en=English", 0, false},
     {"_native", "reconnect_seconds", "Интервал повторов, с", "5", "", 600, false},
-    {"_native", "external_preview", "Текст на внешнем экране", "0",
-     "0=Только число сообщений|1=Имя и текст", 0, false},
     {"_native", "time_offset_minutes", "Поправка времени, минут", "0", "", 1440, false}};
 const std::vector<SettingField> &settingFields() {
     static std::vector<SettingField> v(fields, fields + sizeof(fields) / sizeof(fields[0]));
@@ -167,7 +170,7 @@ bool settingIsToggle(const std::string &key) {
                           "cp1251",       "initial_caps", "show_receipts", "save_history",
                           "show_icons",   "show_sender",  "show_time",     "show_newlines",
                           "show_smileys", "full_editor",  "manual_light",  "telegram_on",
-                          "max_on",       "express_on",   "ticker"};
+                          "max_on",       "express_on",   "ticker",        "circle_cover"};
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
         if (key == keys[i])
             return true;
@@ -186,7 +189,7 @@ const char *settingGroup(const std::string &key) {
         return "Настройки подключения";
     if (key == "telegram_on" || key == "max_on" || key == "express_on")
         return "Сеть моста";
-    if (key == "ticker")
+    if (key == "external_preview")
         return "Разное";
     return "";
 }
@@ -208,6 +211,8 @@ bool migrateJavaSettings(Settings &s) {
         }
     }
     bool changed = false;
+    if (s.get("circle_size") == "176x144")
+        changed = s.remove("circle_size"); // Unsupported on SAedition. Use default CIF.
     if (s.get("font_size").empty() && !s.get("small_font").empty()) {
         s.setInt("font_size", s.getBool("small_font", false) ? 14 : 16);
         changed = true;

@@ -3,6 +3,7 @@
 #include <string>
 namespace tmm {
 // Handler only writes a nonblocking pipe. The UI consumes it on the Qt thread.
+int activationFd();
 bool takeActivationRequest();
 class Instance {
     int fd_;

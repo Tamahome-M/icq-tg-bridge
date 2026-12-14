@@ -17,9 +17,9 @@ typedef void (*DataConstruct)(void *, const QString &, const QString &, unsigned
 typedef bool (*DisplayInfo)(QObject *, const void *);
 } // namespace
 ExternalDisplay::ExternalDisplay(QObject *p)
-    : QObject(p), library_(0), client_(0), attempts_(0), ready_(false) {
+    : QObject(p), library_(0), client_(0), ready_(false) {
     connect(&lifetime_, SIGNAL(timeout()), this, SLOT(expired()));
-    connect(&retry_, SIGNAL(timeout()), this, SLOT(publish()));
+    connect(&refresh_, SIGNAL(timeout()), this, SLOT(publish()));
 }
 ExternalDisplay::~ExternalDisplay() {
     clear();
@@ -53,7 +53,6 @@ bool ExternalDisplay::showText(const QString &title, const QString &text, int se
     }
     title_ = title.left(80);
     text_ = text.left(640);
-    attempts_ = 5;
     if (!client_) {
         // Exact SAedition constructors: InfoClient 108 bytes, embedded InfoData
         // occupies [52,92). Invoke native constructors rather than inventing fields.
@@ -76,41 +75,37 @@ bool ExternalDisplay::showText(const QString &title, const QString &text, int se
     if (seconds > 60)
         seconds = 60;
     lifetime_.start(seconds * 1000, true);
-    if (ready_)
-        publish();
-    retry_.start(1000);
+    // A burst shares one native session. Send the newest count once per
+    // interval instead of repainting the same card every second.
+    if (ready_ && !refresh_.isActive())
+        refresh_.start(200, true);
     return true;
 }
 void ExternalDisplay::sessionReady() {
-    ready_ = true;
-    publish();
+    if (!ready_) {
+        ready_ = true;
+        publish();
+    }
 }
 void ExternalDisplay::publish() {
-    if (!client_ || !ready_ || attempts_ <= 0)
+    if (!client_ || !ready_)
         return;
-    // Native InfoData defaults dialog-id to18; zero buttons, no image. This is
-    // a generic information window, never an SMS record or a media-player item.
+    // SAedition openwindow resolves the final string through RES_ICON_Reader.
+    // Use the stock ICQ flower for the outer display, with no SMS actions.
     unsigned long data[10];
     std::memset(data, 0, sizeof(data));
     QString empty("");
     fn<DataConstruct>(
         dlsym(library_, "_ZN3CLI8InfoDataC1ERK7QStringS3_hS3_S3_S3_NS_15CLI_INFO_DLG_IDE"))(
-        data, title_, text_, 0, empty, empty, empty, 18);
+        data, title_, text_, 0, empty, empty, QString("im_icq_cli4"), 18);
     bool accepted = fn<DisplayInfo>(
         dlsym(library_, "_ZN3CLI10InfoClient11displayInfoERKNS_8InfoDataE"))(client_, data);
     fn<Destroy>(dlsym(library_, "_ZN3CLI8InfoDataD1Ev"))(data);
-    if (!accepted) {
-        retry_.stop();
-        attempts_ = 0;
+    if (!accepted)
         emit error(QString::fromUtf8("Внешний экран отверг уведомление"));
-        return;
-    }
-    if (--attempts_ == 0)
-        retry_.stop();
 }
 void ExternalDisplay::displayClosed() {
-    retry_.stop();
-    attempts_ = 0;
+    refresh_.stop();
     lifetime_.start(0, true);
 }
 void ExternalDisplay::expired() {
@@ -118,9 +113,8 @@ void ExternalDisplay::expired() {
 }
 void ExternalDisplay::clear() {
     lifetime_.stop();
-    retry_.stop();
+    refresh_.stop();
     ready_ = false;
-    attempts_ = 0;
     if (client_) {
         QObject *p = client_;
         client_ = 0;

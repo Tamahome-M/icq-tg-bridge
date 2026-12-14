@@ -14,10 +14,12 @@ static void activate(int) {
     int saved = errno;
     char byte = 1;
     if (activationPipe[1] >= 0) {
-        ssize_t unused = write(activationPipe[1], &byte, 1);
-        (void)unused;
+        while (write(activationPipe[1], &byte, 1) < 0 && errno == EINTR) {}
     }
     errno = saved;
+}
+int activationFd() {
+    return activationPipe[0];
 }
 bool takeActivationRequest() {
     if (activationPipe[0] < 0)

@@ -2,6 +2,7 @@
 #include <qwidget.h>
 #include <ezxsound.h>
 #include <dlfcn.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <linux/limits.h>
@@ -29,7 +30,7 @@ MediaController::MediaController(QObject *parent, bool notification)
     : QObject(parent), library_(0), videoLibrary_(0), engine_(0), video_(0), device_(0), table_(0),
       elapsed_(0), duration_(0), pending_(0), active_(false), failed_(false), videoActive_(false),
       notification_(notification), volume_(70) {
-    connect(&startup_, SIGNAL(timeout()), this, SLOT(startupTimeout()));
+    connect(&deadline_, SIGNAL(timeout()), this, SLOT(playbackTimeout()));
     connect(&completion_, SIGNAL(timeout()), this, SLOT(dispatch()));
 }
 MediaController::~MediaController() {
@@ -179,12 +180,18 @@ bool MediaController::play(const QString &path, int volume, bool audioOnly) {
     }
     if (video)
         video_->show();
-    if (pending_ != 2 && !elapsed_)
-        startup_.start(15000, true);
+    // Each controller owns its own single-shot timer. A ringtone has a hard
+    // limit even when play() reports the first position synchronously.
+    if (pending_ != 2) {
+        if (notification_)
+            deadline_.start(3000, true);
+        else if (!elapsed_)
+            deadline_.start(15000, true);
+    }
     return true;
 }
 void MediaController::release() {
-    startup_.stop();
+    deadline_.stop();
     active_ = false;
     videoActive_ = false;
     if (engine_) {
@@ -216,11 +223,11 @@ bool MediaController::pause(bool paused) {
         return false;
     bool ok = paused ? function<Call>(table_[0x70 / 4])(engine_)
                      : function<Play>(table_[0x6c / 4])(engine_, 1);
-    if (ok && !failed_ && pending_ != 2) {
+    if (ok && !failed_ && pending_ != 2 && !notification_) {
         if (paused)
-            startup_.stop();
+            deadline_.stop();
         else if (!elapsed_)
-            startup_.start(15000, true);
+            deadline_.start(15000, true);
     }
     return ok && !failed_;
 }
@@ -236,15 +243,15 @@ void MediaController::ended() {
     // Keep the first terminal result until dispatch releases the engine.
     // Native callbacks must return before its destructor is called.
     if (active_ && !failed_ && pending_ != 2) {
-        startup_.stop();
+        deadline_.stop();
         pending_ = 2;
         completion_.start(0, true);
     }
 }
 void MediaController::position(unsigned int elapsed, unsigned int duration) {
     if (active_ && !failed_ && pending_ != 2) {
-        if (elapsed)
-            startup_.stop();
+        if (elapsed && !notification_)
+            deadline_.stop();
         elapsed_ = elapsed;
         duration_ = duration;
         if (!pending_)
@@ -256,7 +263,7 @@ void MediaController::playbackError(MPError code) {
     if (!active_ || !engine_ || failed_ || pending_ == 2)
         return;
     failed_ = true;
-    startup_.stop();
+    deadline_.stop();
     pendingError_ = code == 7
                         ? QString::fromUtf8("Звуковое устройство занято (Motorola: 7)")
                         : QString::fromUtf8("Ошибка плеера Motorola: ") + QString::number(code);
@@ -266,19 +273,27 @@ void MediaController::playbackError(MPError code) {
 void MediaController::unavailable() {
     if (active_ && !failed_ && pending_ != 2) {
         failed_ = true;
-        startup_.stop();
+        deadline_.stop();
         pendingError_ = QString::fromUtf8("Звуковое устройство занято");
         pending_ = 3;
         completion_.start(0, true);
     }
 }
-void MediaController::startupTimeout() {
-    if (active_ && !failed_ && pending_ != 2) {
-        failed_ = true;
-        pendingError_ = QString::fromUtf8("Плеер не подтвердил запуск");
-        pending_ = 3;
-        completion_.start(0, true);
+void MediaController::playbackTimeout() {
+    if (!active_ || failed_ || pending_ == 2)
+        return;
+    if (notification_) {
+        // Runs on the Qt event loop outside the Motorola callback. Drop any
+        // queued position and free the ringtone before accepting another.
+        stop();
+        std::fprintf(stderr, "Audio: notification timeout after 3000 ms, ringtone released\n");
+        emit notificationTimedOut();
+        return;
     }
+    failed_ = true;
+    pendingError_ = QString::fromUtf8("Плеер не подтвердил запуск");
+    pending_ = 3;
+    completion_.start(0, true);
 }
 void MediaController::dispatch() {
     int event = pending_;

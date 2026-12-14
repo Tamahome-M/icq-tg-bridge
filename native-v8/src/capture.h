@@ -8,6 +8,7 @@ class QWidget;
 class QDialog;
 namespace tmm {
 class VoiceCapture;
+class CameraUiV8;
 class CaptureController : public QObject {
     Q_OBJECT
   public:
@@ -20,7 +21,11 @@ class CaptureController : public QObject {
     static QStringList supportedEncodings();
     void capturePhoto(const QString &destination);
     void recordVoice(const QString &destination, int seconds);
-    void recordVideo(const QString &destination, int seconds = 30);
+    void recordVideo(const QString &destination, int seconds = 30, bool useCover = false,
+                     bool compact = false);
+    bool setCoverClosed(bool closed);
+    bool coverActive() const;
+    QString coverStatus() const { return coverStatus_; }
     void stop();
     void cancel();
     bool busy() const;
@@ -33,17 +38,20 @@ class CaptureController : public QObject {
     void poll();
 
   private:
-    void camera(const QString &destination, bool video, int seconds);
+    void camera(const QString &destination, bool video, int seconds, bool useCover = false,
+                bool compact = false);
     QString cameraFileName(QDialog *) const;
     bool saveCameraResult(QDialog *, const QString &destination) const;
     static void fitPhotoSize(int &width, int &height, int maximumWidth, int maximumHeight);
     QWidget *window_;
     QDialog *dialog_;
+    CameraUiV8 *videoUi_; // Only while the opted-in dialog is executing.
+    bool coverFailed_;
     bool busy_, cancelled_;
     void *cameraLibrary_, *cameraEngineLibrary_;
     VoiceCapture *voice_;
     QTimer timer_;
-    QString destination_, size_, encoding_;
+    QString destination_, size_, encoding_, coverStatus_;
     unsigned voiceBitrate_, duration_;
     int videoSeconds_;
 };

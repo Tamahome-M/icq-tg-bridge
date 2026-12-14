@@ -9,11 +9,12 @@ class MediaTestObserver : public QObject {
     Q_OBJECT
   public:
     explicit MediaTestObserver(tmm::MediaController &media);
-    unsigned finishedCount, errorCount;
+    unsigned finishedCount, errorCount, timeoutCount;
     bool reportedWhileActive;
     QString lastError;
   public slots:
     void finished();
+    void notificationTimedOut();
     void error(const QString &reason);
 
   private:

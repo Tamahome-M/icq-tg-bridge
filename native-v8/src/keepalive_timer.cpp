@@ -1,6 +1,7 @@
 #include "keepalive_timer.h"
 #include "transport.h"
 #include <sys/ioctl.h>
+#include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -85,6 +86,22 @@ bool KeepaliveTimer::due() {
         return true;
     const uint64_t period = uint64_t(seconds_) * 1000;
     return elapsed(uptimeMs(), lastUptime_, period) || elapsed(wallMs(), lastWall_, period);
+}
+int KeepaliveTimer::timeoutMs() const {
+    if (!seconds_)
+        return -1;
+    if (!count_ || pending_)
+        return 0;
+    // Either clock can reach the deadline first after suspend. The RTC fd
+    // remains in poll even when the software deadline looks far away.
+    const uint64_t up = uptimeMs(), wall = wallMs();
+    uint64_t age = lastUptime_ && up >= lastUptime_ ? up - lastUptime_ : 0;
+    if (lastWall_ && wall >= lastWall_ && wall - lastWall_ > age)
+        age = wall - lastWall_;
+    const uint64_t interval = uint64_t(seconds_) * 1000;
+    if (age >= interval)
+        return 0;
+    return interval - age > INT_MAX ? INT_MAX : int(interval - age);
 }
 void KeepaliveTimer::sent() {
     const char *source = !count_ ? "initial" : pending_ ? "rtc_sw" : "software";
