@@ -56,7 +56,12 @@ extern "C" void _ZN9QLCDLayer5closeEv(int *layer) {
     layer[11] = layerSaved[2];
 }
 extern "C" int __wrap_open64(const char *path, int flags) {
-    assert(!strcmp(path, "/dev/fb/2") && flags == O_RDWR);
+    assert(!strcmp(path, "/dev/fb/2"));
+    if (flags == O_RDONLY && backing < 0) {
+        errno = EACCES;
+        return -1;
+    }
+    assert(flags == O_RDONLY || flags == O_RDWR);
     assert(backing >= 0);
     return panelFd = dup(backing);
 }
@@ -381,6 +386,13 @@ void coverTest(void *lib, void **modelTable) {
     assert(!cover.copyImage(overlay));
     overlay[0x44 / 4] = 36;
     symbol<Action>(lib, "_ZN9CAM_ImageD1Ev")(overlay);
+    char name[] = "/state/test-fb2-XXXXXX";
+    backing = mkstemp(name);
+    assert(backing >= 0 && !unlink(name) && !ftruncate(backing, prefix + frameBytes + 1));
+    unsigned char *fb = static_cast<unsigned char *>(mmap(0, prefix + frameBytes + 1,
+                                  PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0));
+    assert(fb != MAP_FAILED);
+    memset(fb, 0x77, prefix + frameBytes + 1);
     for (int i = 0; i < 3; ++i) {
         void *buffer = symbol<void *(*)(void *, bool)>(lib, "_ZN9CAM_UI_VF11grabBufferWEb")(vf, false);
         assert(buffer);
@@ -402,6 +414,22 @@ void coverTest(void *lib, void **modelTable) {
         assert(output.scanLine(267)[227 * 3] == 239 && output.scanLine(267)[227 * 3 + 1] == 40);
         assert(output.scanLine(267)[227 * 3 + 2] == 252 + i);
         assert(pixels[0] == 0 && pixels[239 * 3] == 239);
+        if (!i) {
+            // Only a matching, acknowledged CLI frame can supply the icons.
+            assert(!tmm::CameraPanel::copyIndicators(output, cover.frame_));
+            for (int row = 0; row < 320; ++row)
+                memcpy(fb + prefix + 720 * row, output.scanLine(row), 720);
+            assert(!tmm::CameraPanel::copyIndicators(output, cover.frame_));
+            fb[prefix + 720 * 12 + 30] = 171;
+            fb[prefix + 720 * 12 + 655] = 199;
+            swapped = true;
+            assert(!tmm::CameraPanel::copyIndicators(output, cover.frame_));
+            swapped = false;
+            assert(output.scanLine(12)[30] != 171 && !cover.checkedIndicators_);
+        } else {
+            assert(cover.indicators_ && output.scanLine(12)[30] == 171);
+            assert(output.scanLine(12)[655] == 199 && !updates);
+        }
     }
     saveSurface(output, "/state/ready.rgba6666");
     unsigned char square[216][216 * 3];
@@ -420,17 +448,27 @@ void coverTest(void *lib, void **modelTable) {
     assert(cover.configured_ && cover.shown_ && !cover.waiting_);
     begin(cover.client_);
     assert(cover.configured_ && cover.shown_);
+    // A tick soon after sending must not grab the recorder's VF again.
+    memset(model.bytes + 0x1ac, 0, 4);
+    cover.panelTime_.start();
+    assert(ui.pollCover() && !cover.waiting_ && !cover.misses_);
+    memcpy(model.bytes + 0x1ac, &ptr, 4);
+    cover.panelTime_ = QTime();
     assert(ui.pollCover() && !cover.waiting_); // identical frame within the same second
     cover.lastAck_ -= 750;
     assert(ui.pollCover() && cover.waiting_); // refresh shutter liveness
     assert(ui.pollCover() && cover.waiting_ && !cover.retries_);
+    // The timer can advance while openwindow still owns the shared surface.
+    int previousSecond = cover.controlsSecond_;
+    cover.elapsed_ = QTime::currentTime().addSecs(-4);
     cover.lastSend_ -= 600;
     assert(ui.pollCover() && cover.waiting_ && cover.retries_ == 1);
+    assert(cover.controlsSecond_ == previousSecond && !updates);
     receive(cover.client_, 25, 0);
     // A transient switch of the native viewfinder must not replace a
     // confirmed preview with a placeholder or reconfigure openwindow.
     memset(model.bytes + 0x1ac, 0, 4);
-    cover.lastSend_ -= 600;
+    cover.panelTime_ = QTime();
     assert(ui.pollCover() && ui.recording());
     assert(cover.shown_ && !cover.waiting_ && cover.sentFrame_ && cover.misses_ == 1);
     assert(!memcmp(square[0], output.scanLine(52) + 12 * 3, sizeof(square[0])));
@@ -445,6 +483,8 @@ void coverTest(void *lib, void **modelTable) {
     assert(ui.pollCover() && cover.elapsed_.elapsed() >= 8000);
     receive(cover.client_, 25, 0);
     saveSurface(output, "/state/recording.rgba6666");
+    assert(output.scanLine(12)[30] == 171 && output.scanLine(12)[655] == 199 && !updates);
+    assert(fb[prefix + 720 * 12 + 30] == 171 && fb[prefix + 720 * 12 + 655] == 199);
     for (int row = 0; row < 216; ++row)
         assert(!memcmp(square[row], output.scanLine(52 + row) + 12 * 3, sizeof(square[row])));
     // 8 s of the 30 s limit should fill just over a quarter of the bar.
@@ -457,12 +497,6 @@ void coverTest(void *lib, void **modelTable) {
     assert(ui.setCoverClosed(false) && !ui.coverActive() && ui.recording());
     assert(ui.startedClosed()); // Opening during the clip must not change its orientation.
     assert(!cover.takeShutter());
-    char name[] = "/state/test-fb2-XXXXXX";
-    backing = mkstemp(name);
-    assert(backing >= 0 && !unlink(name) && !ftruncate(backing, prefix + frameBytes + 1));
-    unsigned char *fb = static_cast<unsigned char *>(mmap(0, prefix + frameBytes + 1,
-                                  PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0));
-    assert(fb != MAP_FAILED);
     memset(fb, 0x77, prefix + frameBytes + 1);
     cover.elapsed_ = QTime::currentTime().addSecs(-8);
     assert(ui.pollCover() && !ui.coverActive() && ui.recording() && updates == 1);

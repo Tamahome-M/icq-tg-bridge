@@ -4,6 +4,7 @@
 #include <qobject.h>
 #include <qdatetime.h>
 #include <qpixmap.h>
+#include <qarray.h>
 
 namespace tmm {
 // One video dialog, possibly several close/open cycles. All camera actions
@@ -31,7 +32,10 @@ class CameraCover : public QObject {
     bool createSurface();
     bool prepareFrame();
     bool copyFrame(void *model);
-    bool copyImage(void *image);
+    struct FrameRead;
+    bool copyImage(void *image, FrameRead *read = 0);
+    bool copyPixmap(const QPixmap *image, FrameRead &read);
+    unsigned char *reserveRows(int stride);
     bool drawControls(bool hasFrame);
     bool updateSurface(bool controlsChanged);
     bool fail(const char *reason);
@@ -41,10 +45,12 @@ class CameraCover : public QObject {
     QObject *client_;
     unsigned long share_[9];
     QPixmap shared_, frame_;
+    QByteArray rows_;
     CameraPanel panel_;
     bool constructed_, created_, ready_, waiting_, shown_, lost_;
     bool recording_, pending_, stopping_, starting_;
     bool panelFailed_, sentFrame_, configured_;
+    bool checkedIndicators_, indicators_;
     const char *source_, *cliState_, *failure_;
     int width_, height_, format_, previewWidth_, previewHeight_;
     int limit_, lastPress_, lastSend_, lastAck_;

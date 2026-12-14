@@ -53,6 +53,7 @@ CameraCover::CameraCover(int seconds)
     : QObject(0), api_(0), client_(0), constructed_(false), created_(false), ready_(false),
       waiting_(false), shown_(false), lost_(false), recording_(false), pending_(false),
       stopping_(false), starting_(false), panelFailed_(false), sentFrame_(false), configured_(false),
+      checkedIndicators_(false), indicators_(false),
       source_("-"), cliState_("-"), failure_(0), width_(0), height_(0), format_(0),
       previewWidth_(0), previewHeight_(0),
       limit_(seconds), lastPress_(0), lastSend_(0), lastAck_(0),
@@ -128,6 +129,7 @@ bool CameraCover::open() {
     panel_.release();
     failure_ = 0;
     cliState_ = "surface";
+    checkedIndicators_ = indicators_ = false;
     if (!api_ || !createSurface()) {
         close();
         return fail("Экран занят");
@@ -183,6 +185,7 @@ void CameraCover::close() {
     }
     shared_ = QPixmap();
     frame_ = QPixmap();
+    rows_ = QByteArray();
 }
 void CameraCover::sessionReady() {
     if (lost_ || ready_)
@@ -241,6 +244,8 @@ QString CameraCover::status() const {
     QString details;
     details.sprintf("%s %x %dx%d  fb2=%s/%d  CLI=%s", source_, format_, width_, height_,
                     panel_.stage(), panel_.error(), cliState_);
+    if (checkedIndicators_)
+        details += indicators_ ? " icons=1" : " icons=0";
     if (previewWidth_ && (previewWidth_ != width_ || previewHeight_ != height_)) {
         QString before;
         before.sprintf("  prev=%dx%d", previewWidth_, previewHeight_);
@@ -299,8 +304,26 @@ bool CameraCover::tick(void *model, bool recording) {
             return fail("Нет связи с экраном");
         return fail(sentFrame_ ? "Экран не подтвердил кадр" : "Нет кадра камеры");
     }
-    if (closed && (!ready_ || lost_ || (waiting_ && now - lastSend_ < 500)))
+    if (closed && (!ready_ || lost_))
         return true;
+    if (closed && waiting_) {
+        // openwindow may still be copying the last frame. Retry the message
+        // without ever modifying that surface before Painted.
+        if (now - lastSend_ >= 500) {
+            ++retries_;
+            lastSend_ = now;
+            send(Frame, 0);
+        }
+        return true;
+    }
+    // Leave time for the native recorder between secondary LCD updates.
+    // Shutter, timer transitions and the ACK heartbeat remain on the UI tick.
+    if (closed && recording && shown_ && !pending_ && !panelTime_.isNull() &&
+        panelTime_.elapsed() < 180 && now - lastAck_ < 700 &&
+        controlsSecond_ == elapsed_.elapsed() / 1000)
+        return true;
+    if (closed)
+        panelTime_.start();
     bool copied = copyFrame(model);
     if (copied)
         lastFrame_.start();
@@ -319,6 +342,12 @@ bool CameraCover::tick(void *model, bool recording) {
         sentFrame_ = copied;
         return true;
     }
+    if (shown_ && !checkedIndicators_) {
+        checkedIndicators_ = true;
+        indicators_ = CameraPanel::copyIndicators(shared_, frame_);
+        controlsChanged = controlsChanged || indicators_;
+        std::fprintf(stderr, "Camera: CLI icons=%d\n", int(indicators_));
+    }
     if (!copied) {
         shown_ = pending_ = false;
         cliState_ = "waiting";
@@ -326,10 +355,8 @@ bool CameraCover::tick(void *model, bool recording) {
         cliState_ = "sent";
     // Keep a stationary live preview acknowledged for the side key. A
     // waiting image requires no further updates once acknowledged.
-    if (!updateSurface(controlsChanged) && !waiting_ && (!copied || now - lastAck_ < 700))
+    if (!updateSurface(controlsChanged) && (!copied || now - lastAck_ < 700))
         return true;
-    if (waiting_)
-        ++retries_;
     if (!configured_) {
         send(Overlay, 0); // Ask openwindow to read camera_exdisplay.
         send(SelfTimer, 0);
@@ -381,16 +408,44 @@ struct Crop {
         }
     }
 };
-bool copyPixmap(QPixmap &frame, const QPixmap *source, bool closed) {
+} // namespace
+
+// grabBufferR holds the native viewfinder lock. Keep it only for the
+// source reads, never through scaling, colour conversion or LCD work.
+struct CameraCover::FrameRead {
+    Api *api;
+    void *vf;
+    FrameRead(Api *a, void *view) : api(a), vf(view) { api->grab(vf); }
+    ~FrameRead() { unlock(); }
+    void unlock() {
+        if (vf) {
+            api->release(vf);
+            vf = 0;
+        }
+    }
+};
+unsigned char *CameraCover::reserveRows(int stride) {
+    unsigned bytes = Side * stride;
+    if (rows_.size() < bytes && !rows_.resize(bytes))
+        return 0;
+    return reinterpret_cast<unsigned char *>(rows_.data());
+}
+bool CameraCover::copyPixmap(const QPixmap *source, FrameRead &read) {
     if (!source || !dimensions(source->width(), source->height()) ||
-        source->depth() != frame.depth() ||
-        source->bytesPerLine() < source->width() * frame.depth() / 8)
+        source->depth() != frame_.depth() ||
+        source->bytesPerLine() < source->width() * frame_.depth() / 8)
         return false;
-    const Crop crop(source->width(), source->height(), closed);
-    const int bytes = frame.depth() / 8;
+    const Crop crop(source->width(), source->height(), active());
+    const int bytes = frame_.depth() / 8, stride = source->width() * bytes;
+    unsigned char *rows = reserveRows(stride);
+    if (!rows)
+        return false;
+    for (int y = 0; y < Side; ++y)
+        std::memcpy(rows + y * stride, source->scanLine(crop.y[y]), stride);
+    read.unlock();
     for (int y = 0; y < Side; ++y) {
-        const unsigned char *row = source->scanLine(crop.y[y]);
-        unsigned char *out = frame.scanLine(Top + y) + Left * bytes;
+        const unsigned char *row = rows + y * stride;
+        unsigned char *out = frame_.scanLine(Top + y) + Left * bytes;
         for (int x = 0; x < Side; ++x) {
             const unsigned char *pixel = row + bytes * crop.x[x];
             *out++ = pixel[0];
@@ -401,6 +456,7 @@ bool copyPixmap(QPixmap &frame, const QPixmap *source, bool closed) {
     }
     return true;
 }
+namespace {
 struct Plane {
     const unsigned char *data;
     int length, stride, width, height;
@@ -414,7 +470,7 @@ inline int clip(int value) {
 }
 } // namespace
 
-bool CameraCover::copyImage(void *image) {
+bool CameraCover::copyImage(void *image, FrameRead *read) {
     if (!image || !field<unsigned char>(image, 12))
         return false;
     int w = width_ = field<int>(image, 0x28), h = height_ = field<int>(image, 0x2c);
@@ -432,8 +488,15 @@ bool CameraCover::copyImage(void *image) {
         const unsigned char *data = field<const unsigned char *>(image, 0x54);
         if (!data || stride < w * 3 || stride > 2048 || length < (h - 1) * stride + w * 3)
             return false;
+        unsigned char *rows = reserveRows(w * 3);
+        if (!rows)
+            return false;
+        for (int y = 0; y < Side; ++y)
+            std::memcpy(rows + y * w * 3, data + crop.y[y] * stride, w * 3);
+        if (read)
+            read->unlock();
         for (int y = 0; y < Side; ++y) {
-            const unsigned char *row = data + crop.y[y] * stride;
+            const unsigned char *row = rows + y * w * 3;
             unsigned char *out = frame_.scanLine(Top + y) + Left * (rgb18 ? 3 : 2);
             for (int x = 0; x < Side; ++x) {
                 const unsigned char *pixel = row + crop.x[x] * 3;
@@ -463,10 +526,21 @@ bool CameraCover::copyImage(void *image) {
         if (!planes[i].valid(i ? w / 2 : w, h))
             return false;
     }
+    unsigned char *rows = reserveRows(w * 2);
+    if (!rows)
+        return false;
+    unsigned char *dst = rows;
     for (int y = 0; y < Side; ++y) {
-        const unsigned char *row[3];
-        for (int p = 0; p < 3; ++p)
-            row[p] = planes[p].data + crop.y[y] * planes[p].stride;
+        for (int p = 0; p < 3; ++p) {
+            std::memcpy(dst, planes[p].data + crop.y[y] * planes[p].stride, planes[p].width);
+            dst += planes[p].width;
+        }
+    }
+    if (read)
+        read->unlock();
+    for (int y = 0; y < Side; ++y) {
+        const unsigned char *line = rows + y * w * 2;
+        const unsigned char *row[3] = {line, line + w, line + w + w / 2};
         unsigned char *out = frame_.scanLine(Top + y) + Left * (rgb18 ? 3 : 2);
         for (int x = 0; x < Side; ++x) {
             int sx = crop.x[x];
@@ -515,7 +589,7 @@ bool CameraCover::copyFrame(void *model) {
         index >= (end - begin) / sizeof(void *) ||
         !field<void *>(reinterpret_cast<void *>(begin), index * 4))
         return false;
-    api_->grab(vf);
+    FrameRead read(api_, vf);
     bool ok;
     if (pixmap) {
         QPixmap *image = api_->pixmap(vf);
@@ -523,10 +597,9 @@ bool CameraCover::copyFrame(void *model) {
             width_ = image->width();
             height_ = image->height();
         }
-        ok = copyPixmap(frame_, image, active());
+        ok = copyPixmap(image, read);
     } else
-        ok = copyImage(api_->image(vf));
-    api_->release(vf);
+        ok = copyImage(api_->image(vf), &read);
     if (!ok)
         source_ = pixmap ? "bad-pixmap" : "bad-image";
     return ok;
@@ -543,7 +616,11 @@ bool CameraCover::drawControls(bool hasFrame) {
     font.setPixelSize(18);
     font.setBold(true);
     p.setFont(font);
-    p.fillRect(0, 0, Width, Top, Qt::black);
+    const int header = active() ? CameraPanel::IndicatorHeight : 0;
+    const int label = active() ? header : 14;
+    // On a fresh fold the same pixmap can still contain open-lid text.
+    int keep = active() && indicators_ ? header : 0;
+    p.fillRect(0, keep, Width, Top - keep, Qt::black);
     p.fillRect(0, Top + Side, Width, Top, Qt::black);
     p.setPen(Qt::white);
     if (!hasFrame) {
@@ -553,20 +630,20 @@ bool CameraCover::drawControls(bool hasFrame) {
     if (recording_) {
         QString timer;
         timer.sprintf("0:%02d / 0:%02d", secs, limit_);
-        p.drawText(12, 14, Width - 12, 34, Qt::AlignCenter, timer);
+        p.drawText(12, label, Width - 12, Top - label, Qt::AlignCenter, timer);
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(242, 58, 68));
-        p.drawEllipse(41, 24, 13, 13);
+        p.drawEllipse(41, (label + Top - 13) / 2, 13, 13);
         p.fillRect(Left, Top + Side, Side * secs / limit_, 3, QColor(242, 58, 68));
     } else
-        p.drawText(0, 14, Width, 34, Qt::AlignCenter, uiText("Кружок"));
+        p.drawText(0, label, Width, Top - label, Qt::AlignCenter, uiText("Кружок"));
     p.setPen(Qt::white);
     font.setPixelSize(16);
     p.setFont(font);
     if (hasFrame)
         p.drawText(0, Top + Side + 4, Width, 32, Qt::AlignCenter,
-                   uiText(recording_ ? "Стоп и отправка" :
-                          active() ? "Боковая • Старт" : "Центр • Старт"));
+                   uiText(recording_ ? (active() ? "Боковая • Стоп" : "Центр • Стоп")
+                                     : (active() ? "Боковая • Старт" : "Центр • Старт")));
     return true;
 }
 } // namespace tmm

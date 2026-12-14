@@ -96,6 +96,17 @@ void Window::playerMenu() {
 }
 bool Window::mediaKey(int code) {
     const bool fire = code == KEYCODE_CENTER_SELECT || code == Key_Enter || code == KEYCODE_5;
+    if (view().kind == View::AttachmentReview) {
+        if (closed_ || !isVisible() || locked_)
+            return true;
+        if (code == KEYCODE_UP || code == KEYCODE_DOWN)
+            return false; // standard list navigation
+        if (fire || code == KEYCODE_RSK)
+            activateSelected();
+        else if (code == KEYCODE_LSK || code == KEYCODE_CLEAR)
+            back();
+        return true;
+    }
     if (view().kind == View::Recording) {
         if (fire) {
             if (capture_.busy() && view().context != "recording-stopping") {
@@ -304,9 +315,20 @@ bool Window::activateMedia(const Row &chosen) {
         nextVideo();
         return true;
     }
-    // Compatibility entry points are retained for stored hotkeys only, not menus.
+    if (action == "circle-preview" || action == "circle-send") {
+        if (view().kind != View::AttachmentReview || !captureOwned_ || captureKind_ != 2 ||
+            capturePath_.empty() || id != captureUin_ || view().uin != captureUin_ ||
+            closed_ || locked_ || !isVisible() || outgoingRequest_)
+            return true;
+        if (action == "circle-preview")
+            previewAttachment();
+        else
+            upload(capturePath_, captureKind_, captureUin_);
+        return true;
+    }
+    // Old hotkeys cannot confirm a newly recorded video.
     if (action == "capture-send" || action == "attachment-pending") {
-        if (!capturePath_.empty())
+        if (!capturePath_.empty() && !(captureOwned_ && captureKind_ == 2))
             upload(capturePath_, captureKind_, captureUin_);
         return true;
     }

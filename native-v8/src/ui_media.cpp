@@ -48,11 +48,11 @@ static QString uploadFailure(unsigned kind) {
              : kind == 3 ? "Голосовое не отправлено"
                          : "Файл не отправлен");
 }
-// Kept as an internal entry point for callers restoring an interrupted upload.
-// Java has no attachment-review menu: selection/capture starts the upload.
 void Window::reviewAttachment(const std::string &path, unsigned kind, uint32_t target, bool owned) {
     struct stat st;
     if (!target || stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        if (owned && !outgoingRequest_)
+            unlink(path.c_str());
         info(u(!target ? "Не выбран чат" : "Файл недоступен или пуст"));
         return;
     }
@@ -66,6 +66,26 @@ void Window::reviewAttachment(const std::string &path, unsigned kind, uint32_t t
     captureKind_ = kind;
     captureUin_ = target;
     captureOwned_ = owned;
+    // The camera's Insert result only finalizes a recording. Both the side
+    // key and the 30 s limit can produce it while the phone is still folded.
+    if (owned && kind == 2) {
+        View v(View::AttachmentReview, u("Отправить кружок?"));
+        v.context = "attachment-review";
+        v.uin = target;
+        v.details = u("Кому: ") + name(target);
+        unsigned seconds = capture_.durationSeconds();
+        if (seconds)
+            v.details += "\n" + QString::number(seconds) + u(" с");
+        // A repeated Stop key must never land on Send.
+        v.rows.push_back(Row(u("Посмотреть"), "circle-preview", target));
+        v.rows.push_back(Row(u("Отправить"), "circle-send", target));
+        v.rows.push_back(Row(u("Отмена"), "back"));
+        notice_ = QString::null;
+        push(v);
+        if (view().kind != View::AttachmentReview)
+            discardAttachment();
+        return;
+    }
     upload(path, kind, target);
 }
 void Window::showAttachmentReview() {
@@ -77,7 +97,7 @@ void Window::showAttachmentReview() {
     v.uin = captureUin_;
     v.status = uploadFailure(captureKind_);
     v.details = u(fileName(capturePath_));
-    if (view().context == "transfer-failed") {
+    if (view().context == "transfer-failed" || view().kind == View::AttachmentReview) {
         view() = v;
         update();
     } else
@@ -524,7 +544,7 @@ void Window::upload(const std::string &path, unsigned kind, uint32_t target) {
     c.requestId = client_.nextRequestId();
     c.media = mediaSettings(settings_);
     if (send(c)) {
-        if (view().context == "transfer-failed")
+        if (view().context == "transfer-failed" || view().kind == View::AttachmentReview)
             stack_.pop_back();
         outgoingRequest_ = c.requestId;
         pending_[c.requestId] = "upload";

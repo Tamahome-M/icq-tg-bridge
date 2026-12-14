@@ -28,14 +28,14 @@ bool CameraPanel::onCover() const {
     return ioctl(fd_, FBIOGET_CURRENT_PANEL, &panel) == 0 && panel == CLI_PANEL;
 }
 bool CameraPanel::fail(const char *stage, int error) {
-    std::fprintf(stderr, "Camera: open lid fb2 %s errno=%d\n", stage, error);
+    std::fprintf(stderr, "Camera: fb2 %s errno=%d\n", stage, error);
     stage_ = stage;
     error_ = error;
     release();
     return false;
 }
-bool CameraPanel::attach(const QPixmap &frame) {
-    fd_ = ::open("/dev/fb/2", O_RDWR);
+bool CameraPanel::attach(const QPixmap &frame, bool readOnly) {
+    fd_ = ::open("/dev/fb/2", readOnly ? O_RDONLY : O_RDWR);
     if (fd_ < 0)
         return fail("open", errno);
     fcntl(fd_, F_SETFD, FD_CLOEXEC);
@@ -62,16 +62,67 @@ bool CameraPanel::attach(const QPixmap &frame) {
     unsigned prefix = fix.smem_start & 4095;
     size_ = fix.line_length * var.yres;
     length_ = prefix + size_;
-    void *address = mmap(0, length_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    void *address = mmap(0, length_, readOnly ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
     if (address == MAP_FAILED)
         return fail("mmap", errno);
     map_ = static_cast<unsigned char *>(address);
     pixels_ = map_ + prefix;
+    if (readOnly)
+        return true;
     original_ = static_cast<unsigned char *>(std::malloc(size_ * 2));
     if (!original_)
         return fail("memory", ENOMEM);
     last_ = original_ + size_;
     std::memcpy(original_, pixels_, size_);
+    return true;
+}
+bool CameraPanel::copyIndicators(const QPixmap &acknowledged, QPixmap &frame) {
+    // Read the fixed camera symbols once, only after openwindow has painted
+    // our preview. Including them in subsequent frames avoids a black flash
+    // between the shell's drawPixmap and its separate icon paints.
+    CameraPanel reader;
+    if (UTIL_GetFlipStatus() != SYSTEM_FLIP_CLOSE || frame.width() != 240 ||
+        frame.height() != 320 || frame.depth() != 24 || frame.bytesPerLine() != 720 ||
+        acknowledged.width() != 240 || acknowledged.height() != 320 ||
+        !reader.attach(acknowledged, true))
+        return false;
+    const unsigned char *screen = reader.pixels_;
+    // A call, another application or a change of panel must invalidate this
+    // read. Compare the preview and both captions, ignoring unused alpha.
+    for (int y = IndicatorHeight; y < 320; ++y) {
+        const unsigned char *expected = acknowledged.scanLine(y);
+        const unsigned char *actual = screen + y * 720;
+        if (!std::memcmp(actual, expected, 720))
+            continue;
+        for (int i = 0; i < 720; i += 3)
+            if (actual[i] != expected[i] || actual[i + 1] != expected[i + 1] ||
+                ((actual[i + 2] ^ expected[i + 2]) & 3))
+                return false;
+    }
+    // Only the left camera symbol and the right count/size/storage
+    // group belong to the camera skin. Reject an unpainted header.
+    const int leftEnd = 40 * 3, rightStart = 150 * 3;
+    bool left = false, right = false;
+    for (int y = 0; y < IndicatorHeight; ++y) {
+        const unsigned char *row = screen + y * 720;
+        for (int x = 0; x < 720; x += 3)
+            if (row[x] || row[x + 1] || (row[x + 2] & 3)) {
+                if (x < leftEnd)
+                    left = true;
+                else if (x >= rightStart)
+                    right = true;
+                else
+                    return false;
+            }
+    }
+    if (!left || !right || !reader.onCover() || UTIL_GetFlipStatus() != SYSTEM_FLIP_CLOSE)
+        return false;
+    for (int y = 0; y < IndicatorHeight; ++y) {
+        unsigned char *dst = frame.scanLine(y);
+        const unsigned char *row = screen + y * 720;
+        std::memcpy(dst, row, leftEnd);
+        std::memcpy(dst + rightStart, row + rightStart, 720 - rightStart);
+    }
     return true;
 }
 bool CameraPanel::present(const QPixmap &frame, bool controlsChanged) {

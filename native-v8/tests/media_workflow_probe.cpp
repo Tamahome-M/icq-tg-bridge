@@ -252,9 +252,55 @@ class UiProbe {
                 "successful photo ACK retires the owned camera result");
         put("/state/owned-circle.3gp");
         window.captureUin_ = contact.uin;
+        size_t beforeCircle = submitted.size();
+        window.flipChanged(true);
         captured(window, "/state/owned-circle.3gp", "video/3gpp");
-        require(window.outgoingRequest_ && submitted.back().type == Command::UploadVideo,
-                "provided camera result starts circle upload without a review screen");
+        require(!window.outgoingRequest_ && submitted.size() == beforeCircle &&
+                    window.view().kind == View::AttachmentReview &&
+                    window.view().uin == contact.uin && window.view().rows.size() == 3 &&
+                    window.view().rows[window.view().selected].action == "circle-preview",
+                "folded video completion only queues a local review, with safe initial selection");
+        window.key(KEYCODE_SIDE_SELECT);
+        window.activate(window.view().rows[1]);
+        window.flipChanged(false);
+        window.activate(Row(QString::null, "capture-send", contact.uin));
+        window.activate(Row(QString::null, "attachment-pending", contact.uin));
+        window.activate(Row(QString::null, "circle-send", contact.uin + 1));
+        require(!window.outgoingRequest_ && submitted.size() == beforeCircle,
+                "shutter, unfolding, old shortcuts and another recipient cannot confirm");
+        simulateVideo = true;
+        window.key(KEYCODE_CENTER_SELECT);
+        require(window.view().directory == "outgoing-preview" &&
+                    window.playPath_ == "/state/owned-circle.3gp",
+                "Preview plays the local circle");
+        window.mediaFinished();
+        window.key(KEYCODE_CLEAR);
+        simulateVideo = false;
+        require(window.view().kind == View::AttachmentReview &&
+                    submitted.size() == beforeCircle && !access("/state/owned-circle.3gp", F_OK),
+                "closing preview returns to the same unsent recording");
+        window.key(KEYCODE_CLEAR);
+        require(window.view().kind == View::Chat && submitted.size() == beforeCircle &&
+                    access("/state/owned-circle.3gp", F_OK) != 0 && window.capturePath_.empty(),
+                "Back discards only the local recording");
+        put("/state/owned-circle.3gp");
+        window.captureUin_ = contact.uin;
+        captured(window, "/state/owned-circle.3gp", "video/3gpp");
+        window.key(KEYCODE_UP);
+        window.key(KEYCODE_CENTER_SELECT);
+        require(window.view().kind == View::Chat && submitted.size() == beforeCircle &&
+                    access("/state/owned-circle.3gp", F_OK) != 0,
+                "Cancel discards a circle recorded with the lid open");
+        put("/state/owned-circle.3gp");
+        window.captureUin_ = contact.uin;
+        captured(window, "/state/owned-circle.3gp", "video/3gpp");
+        window.key(KEYCODE_DOWN);
+        window.key(KEYCODE_CENTER_SELECT);
+        require(window.outgoingRequest_ && submitted.size() == beforeCircle + 1 &&
+                    submitted.back().type == Command::UploadVideo &&
+                    submitted.back().uin == contact.uin &&
+                    submitted.back().path == "/state/owned-circle.3gp",
+                "only Send submits a single circle to the original chat");
         ack(window, window.outgoingRequest_, false);
         require(window.view().context == "transfer-failed" &&
                     access("/state/owned-circle.3gp", F_OK) == 0,
@@ -567,7 +613,11 @@ class UiProbe {
             received(window, "/state/phone/photo.jpg", "photo", "photo.jpg");
         else if (scene && !strcmp(scene, "voice"))
             window.beginCapture(3, target);
-        else if (scene && !strcmp(scene, "connection")) {
+        else if (scene && !strcmp(scene, "review")) {
+            put("/state/review.3gp");
+            window.captureUin_ = target;
+            captured(window, "/state/review.3gp", "video/3gpp");
+        } else if (scene && !strcmp(scene, "connection")) {
             window.connectionState_ = Event::Connecting;
             window.connectionProgress_ = 65;
             window.connectionStage_ = uiText("Согласование протокола");
