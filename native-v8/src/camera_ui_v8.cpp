@@ -21,6 +21,12 @@ template <class T> T fn(void *value) {
 bool named(QObject *object, const char *name) {
     return object && std::strcmp(object->className(), name) == 0;
 }
+bool isRecording(void *model) {
+    int state = 0;
+    if (model)
+        std::memcpy(&state, static_cast<char *>(model) + 564, sizeof(state));
+    return state == 2;
+}
 bool resultView(QObject *object, bool video) {
     // Video-only service dialogs finish through frame 4 / VideoPreviewView.
     // The MMS-style VideoInsertView (frame 10) is another native path.
@@ -178,7 +184,8 @@ bool CameraUiV8::pollCover() {
         cover_->close();
         return true;
     }
-    if (!cover_->tick(cameraModel(), recording()))
+    void *model = cameraModel();
+    if (!cover_->tick(model, isRecording(model)))
         return false;
     if (cover_->takeShutter()) {
         QWidget *target = viewfinder(dialog_);
@@ -243,12 +250,7 @@ void *CameraUiV8::cameraModel() const {
     return table == modelVtable_ + 2 ? model : 0;
 }
 bool CameraUiV8::recording() const {
-    void *model = cameraModel();
-    if (!model)
-        return false;
-    int state = 0;
-    std::memcpy(&state, static_cast<char *>(model) + 564, sizeof(state));
-    return state == 2;
+    return isRecording(cameraModel());
 }
 bool CameraUiV8::invoke(QObject *receiver, const char *name) {
     if (!receiver)

@@ -8,7 +8,7 @@ class CameraPanel {
   public:
     CameraPanel();
     ~CameraPanel();
-    bool present(const QPixmap &frame);
+    bool present(const QPixmap &frame, bool controlsChanged = true);
     void release();
     const char *stage() const { return stage_; }
     int error() const { return error_; }

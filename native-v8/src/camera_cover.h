@@ -32,7 +32,8 @@ class CameraCover : public QObject {
     bool prepareFrame();
     bool copyFrame(void *model);
     bool copyImage(void *image);
-    void drawControls(bool hasFrame);
+    bool drawControls(bool hasFrame);
+    bool updateSurface(bool controlsChanged);
     bool fail(const char *reason);
     void send(int code, int value);
     struct Api;
@@ -43,11 +44,12 @@ class CameraCover : public QObject {
     CameraPanel panel_;
     bool constructed_, created_, ready_, waiting_, shown_, lost_;
     bool recording_, pending_, stopping_, starting_;
-    bool panelFailed_, sentFrame_;
+    bool panelFailed_, sentFrame_, configured_;
     const char *source_, *cliState_, *failure_;
     int width_, height_, format_, previewWidth_, previewHeight_;
     int limit_, lastPress_, lastSend_, lastAck_;
-    QTime session_, elapsed_, panelTime_;
+    int controlsSecond_, misses_, retries_;
+    QTime session_, elapsed_, panelTime_, lastFrame_;
 };
 } // namespace tmm
 #endif

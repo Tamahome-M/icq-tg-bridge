@@ -74,7 +74,7 @@ bool CameraPanel::attach(const QPixmap &frame) {
     std::memcpy(original_, pixels_, size_);
     return true;
 }
-bool CameraPanel::present(const QPixmap &frame) {
+bool CameraPanel::present(const QPixmap &frame, bool controlsChanged) {
     if (frame.width() != 240 || frame.height() != 320 || frame.depth() != 24 ||
         frame.bytesPerLine() != 720)
         return fail("size", 0);
@@ -87,8 +87,11 @@ bool CameraPanel::present(const QPixmap &frame) {
         return fail("busy", 0);
     // With the lid unfolded, the outside LCD is upside down relative to
     // the keypad. Only rotate the display copy, never the encoder input.
-    unsigned char *out = last_;
-    for (int y = 319; y >= 0; --y) {
+    const int margin = written_ && !controlsChanged ? (320 - 216) / 2 : 0;
+    int first = 320, last = -1;
+    unsigned char row[720];
+    for (int y = 319 - margin; y >= margin; --y) {
+        unsigned char *out = row;
         const unsigned char *src = frame.scanLine(y) + 720;
         for (int x = 0; x < 240; ++x) {
             src -= 3;
@@ -96,8 +99,18 @@ bool CameraPanel::present(const QPixmap &frame) {
             *out++ = src[1];
             *out++ = src[2];
         }
+        int index = 319 - y;
+        unsigned char *previous = last_ + 720 * index;
+        if (!written_ || std::memcmp(previous, row, sizeof(row))) {
+            std::memcpy(previous, row, sizeof(row));
+            if (index < first)
+                first = index;
+            last = index;
+        }
     }
-    std::memcpy(pixels_, last_, size_);
+    if (last < first)
+        return true;
+    std::memcpy(pixels_ + first * 720, last_ + first * 720, (last - first + 1) * 720);
     written_ = true;
     // SAedition mxcfb_ioctl and openwindow pass the enum by value. The
     // one-shot update automatically returns this panel to static mode.

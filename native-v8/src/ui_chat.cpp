@@ -177,11 +177,24 @@ bool Window::send(Command c) {
 void Window::eventsReady() {
     std::vector<Event> events;
     client_.drainEvents(events);
+    const bool nested = drainingEvents_;
+    drainingEvents_ = true;
     for (size_t i = 0; i < events.size(); ++i)
         if (events[i].generation == generation_)
             consume(events[i]);
         else if (events[i].type == Event::Media && !events[i].path.empty())
             unlink(events[i].path.c_str());
+    drainingEvents_ = nested;
+    flushRoster();
+}
+void Window::rosterChanged() {
+    rosterDirty_ = true;
+    flushRoster();
+}
+void Window::flushRoster() {
+    if (rosterDirty_ && !drainingEvents_ && !closed_ && isVisible() && !stack_.empty() &&
+        view().kind == View::Roster)
+        rebuildRoster();
 }
 void Window::consume(const Event &e) {
     if (consumeJavaMenu(e))
@@ -225,7 +238,7 @@ void Window::consume(const Event &e) {
                 platform_.notifyDisconnected(settingNumber(settings_, "disconnect_volume"));
         }
         if (view().kind == View::Roster)
-            rebuildRoster();
+            rosterChanged();
         update();
         return;
     }
@@ -285,7 +298,7 @@ void Window::consume(const Event &e) {
         if (!storage_->saveRoster(contacts_, error))
             note(error);
         if (view().kind == View::Roster)
-            rebuildRoster();
+            rosterChanged();
         else if (stoppedTyping)
             update();
         return;
@@ -293,13 +306,15 @@ void Window::consume(const Event &e) {
     if (e.type == Event::Presence) {
         const bool stoppedTyping = !online(e.status) && typingPeers_.erase(e.uin);
         ContactRecord *c = contact(e.uin);
-        if (c) {
+        const bool changed = c && (c->status != e.status ||
+            (!e.contacts.empty() && c->avatarHash != e.contacts[0].avatarHash));
+        if (changed) {
             c->status = e.status;
             if (!e.contacts.empty())
                 c->avatarHash = e.contacts[0].avatarHash;
         }
-        if (view().kind == View::Roster)
-            rebuildRoster();
+        if (changed && view().kind == View::Roster)
+            rosterChanged();
         else if (stoppedTyping)
             update();
         return;
@@ -469,7 +484,7 @@ void Window::consume(const Event &e) {
         pendingUin_.erase(e.requestId);
         mediaRequests_.erase(e.requestId);
         if (view().kind == View::Roster)
-            rebuildRoster();
+            rosterChanged();
         return;
     }
     if (e.type == Event::Progress) {
@@ -714,7 +729,7 @@ void Window::incoming(const MessageRecord &m) {
     if (!m.outgoing)
         notify(m);
     if (view().kind == View::Roster)
-        rebuildRoster();
+        rosterChanged();
     if (!m.outgoing && !visible) {
         for (size_t i = 0; i < stack_.size(); ++i)
             if (stack_[i].context == "all-chats")
@@ -752,6 +767,7 @@ void Window::notify(const MessageRecord &m) {
     if (settingFlag(settings_, "ticker") && !locked_) {
         ticker_ = name(m.uin) + ": " + u(m.text);
         tickerUntil_ = ms + 5000;
+        scheduleTick();
     }
 }
 static void appendContactRows(View &view, std::vector<size_t> &indices,
@@ -785,6 +801,7 @@ struct RosterMembers {
 void Window::rebuildRoster() {
     if (stack_.empty() || view().kind != View::Roster)
         return;
+    rosterDirty_ = false;
     View &v = view();
     Row old;
     if (v.selected >= 0 && v.selected < (int)v.rows.size())

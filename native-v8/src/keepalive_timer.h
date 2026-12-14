@@ -23,6 +23,7 @@ class KeepaliveTimer {
         return fd_;
     }
     short pollNow() const;
+    int timeoutMs() const;
     void observed(short events);
     bool due();
     void sent();

@@ -1,5 +1,6 @@
 #include "instance.h"
 #include <assert.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
@@ -16,6 +17,8 @@ int main(int argc, char **argv) {
     assert(mkdtemp(path));
     tmm::Instance owner;
     assert(owner.acquire(path, error) == 1);
+    struct pollfd restore = {tmm::activationFd(), POLLIN, 0};
+    assert(restore.fd >= 0 && poll(&restore, 1, 0) == 0);
     assert(!tmm::takeActivationRequest());
     pid_t child = fork();
     assert(child >= 0);
@@ -27,7 +30,9 @@ int main(int argc, char **argv) {
     while (waitpid(child, &result, 0) < 0) {
     }
     assert(WIFEXITED(result) && WEXITSTATUS(result) == 0);
+    assert(poll(&restore, 1, 0) == 1 && (restore.revents & POLLIN));
     assert(tmm::takeActivationRequest());
+    assert(poll(&restore, 1, 0) == 0);
     assert(!tmm::takeActivationRequest());
     for (unsigned i = 0; i < 100; ++i)
         raise(SIGUSR1);

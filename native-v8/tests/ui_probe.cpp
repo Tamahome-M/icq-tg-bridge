@@ -657,7 +657,10 @@ class UiProbe {
         w.tick();
         require(w.isVisible() && w.lightOn_ && w.lastActivity_ != 0,
                 "restoring the dimmed application wakes light and resets idle time");
+        w.noticeUntil_ = w.tickerUntil_ = 0;
         w.hide();
+        require(!w.lightOn_, "background releases the backlight request");
+        require(!w.timer_.isActive(), "hidden window without deadlines stops its clock");
         static_cast<Application *>(qApp)->slotRaise();
         require(w.isVisible() && w.lightOn_,
                 "native application activation restores its main window");
@@ -820,8 +823,14 @@ class UiProbe {
         w.consume(buddyStatus);
         require(w.systemMenu_->revision() == rosterRevision,
                 "unchanged presence reuses the native roster without repaint rebuild");
+        w.hide();
         buddyStatus.status = 0xffffffffU;
         w.consume(buddyStatus);
+        require(w.rosterDirty_ && w.view().rows[1].uin == b.uin,
+                "background presence defers native roster work");
+        w.resume();
+        require(!w.rosterDirty_ && w.view().rows[w.view().selected].uin == b.uin,
+                "foreground flush preserves the selected contact");
         w.view().selected = 0;
         w.update();
         QKeyEvent up(QEvent::KeyPress, KEYCODE_UP, 0, 0);

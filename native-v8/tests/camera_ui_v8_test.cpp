@@ -335,6 +335,8 @@ void coverTest(void *lib, void **modelTable) {
     assert(ui.pollCover() && cover.waiting_ && !cover.sentFrame_);
     receive(cover.client_, 25, 0); // A rendered waiting message is not a preview.
     assert(!cover.shown_ && !cover.waiting_);
+    cover.lastSend_ -= 600;
+    assert(ui.pollCover() && !cover.waiting_ && cover.configured_);
     receive(cover.client_, 20, 0);
     assert(!cover.takeShutter()); // No recording before the first visible frame.
     unsigned long vf[32] = {0}, reader[9] = {0};
@@ -413,10 +415,34 @@ void coverTest(void *lib, void **modelTable) {
     receive(cover.client_, 20, 0);
     assert(ui.pollCover() && ui.recording() && !view.stops);
     receive(cover.client_, 25, 0);
-    assert(ui.pollCover() && cover.waiting_ && cover.recording_);
-    receive(cover.client_, 25, 0);
-    cover.elapsed_ = QTime::currentTime().addSecs(-8);
     assert(ui.pollCover() && cover.recording_);
+    receive(cover.client_, 25, 0);
+    assert(cover.configured_ && cover.shown_ && !cover.waiting_);
+    begin(cover.client_);
+    assert(cover.configured_ && cover.shown_);
+    assert(ui.pollCover() && !cover.waiting_); // identical frame within the same second
+    cover.lastAck_ -= 750;
+    assert(ui.pollCover() && cover.waiting_); // refresh shutter liveness
+    assert(ui.pollCover() && cover.waiting_ && !cover.retries_);
+    cover.lastSend_ -= 600;
+    assert(ui.pollCover() && cover.waiting_ && cover.retries_ == 1);
+    receive(cover.client_, 25, 0);
+    // A transient switch of the native viewfinder must not replace a
+    // confirmed preview with a placeholder or reconfigure openwindow.
+    memset(model.bytes + 0x1ac, 0, 4);
+    cover.lastSend_ -= 600;
+    assert(ui.pollCover() && ui.recording());
+    assert(cover.shown_ && !cover.waiting_ && cover.sentFrame_ && cover.misses_ == 1);
+    assert(!memcmp(square[0], output.scanLine(52) + 12 * 3, sizeof(square[0])));
+    memcpy(model.bytes + 0x1ac, &ptr, 4);
+    cover.elapsed_ = QTime::currentTime().addSecs(-8);
+    assert(ui.pollCover() && cover.recording_ && cover.waiting_);
+    receive(cover.client_, 25, 0);
+    void **head = modelTable + 2;
+    memset(model.bytes, 0, 4);
+    assert(ui.pollCover() && cover.recording_ && !cover.waiting_);
+    memcpy(model.bytes, &head, sizeof(head));
+    assert(ui.pollCover() && cover.elapsed_.elapsed() >= 8000);
     receive(cover.client_, 25, 0);
     saveSurface(output, "/state/recording.rgba6666");
     for (int row = 0; row < 216; ++row)
@@ -447,6 +473,14 @@ void coverTest(void *lib, void **modelTable) {
     assert(fb[prefix + 720 * 52 + 12 * 3] == 0);
     assert(fb[prefix + 720 * 52 + 12 * 3 + 2] == 254);
     assert(!view.stops && view.presses == 1);
+    memset(model.bytes + 0x1ac, 0, 4);
+    cover.panelTime_ = QTime();
+    assert(ui.pollCover() && updates == 1 && ui.recording());
+    assert(fb[prefix + 720 * 52 + 12 * 3 + 2] == 254);
+    memcpy(model.bytes + 0x1ac, &ptr, 4);
+    cover.panelTime_ = QTime();
+    cover.elapsed_ = QTime::currentTime().addSecs(-8);
+    assert(ui.pollCover() && updates == 1);
     cover.panel_.release();
     assert(updates == 2);
     for (int i = 0; i < prefix + frameBytes + 1; ++i)
@@ -509,6 +543,26 @@ void coverTest(void *lib, void **modelTable) {
     other.lastAck_ = -5100;
     assert(!other.tick(model.bytes, false));
     assert(other.failure() == QString::fromUtf8("Экран не подтвердил кадр"));
+    other.close();
+    // A long outage must disarm the shutter, keep a single waiting image
+    // and expire even when openwindow is still acknowledging placeholders.
+    assert(other.open());
+    begin(other.client_);
+    assert(other.tick(model.bytes, false));
+    receive(other.client_, 25, 0);
+    other.lastFrame_ = QTime::currentTime().addSecs(-2);
+    assert(other.tick(0, false) && !other.shown_ && other.waiting_);
+    receive(other.client_, 25, 0);
+    receive(other.client_, 20, 0);
+    assert(!other.takeShutter() && other.tick(0, false) && !other.waiting_);
+    assert(other.tick(model.bytes, false) && other.waiting_);
+    receive(other.client_, 25, 0);
+    assert(other.shown_ && other.configured_);
+    other.lastFrame_ = QTime::currentTime().addSecs(-2);
+    assert(other.tick(0, false));
+    receive(other.client_, 25, 0);
+    other.lastAck_ = -5100;
+    assert(!other.tick(0, false) && other.failure() == QString::fromUtf8("Нет кадра камеры"));
     other.close();
     symbol<Action>(lib, "_ZN15CAM_UI_PixmapVFD1Ev")(vf);
     memset(model.bytes + 0x1ac, 0, 4);

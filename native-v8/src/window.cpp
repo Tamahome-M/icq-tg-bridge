@@ -60,7 +60,8 @@ static bool chatLoading(uint32_t id, const std::map<uint32_t, std::string> &requ
 }
 Window::Window(const std::string &dir)
     : QWidget(0, "telemotomax", WRepaintNoErase | WResizeNoErase), storage_(new Storage(dir)),
-      platform_(this), player_(this), capture_(this), notifier_(0), editor_(0), inputIndicator_(0),
+      platform_(this), player_(this), capture_(this), notifier_(0), timerDue_(0),
+      rosterDirty_(false), drainingEvents_(false), editor_(0), inputIndicator_(0),
       systemMenu_(0), systemChrome_(0), data_(dir), editUin_(0), quoteUin_(0), captureUin_(0),
       pickUin_(0), videoUin_(0), videoSegment_(0), outgoingRequest_(0),
       connectionState_(Event::Disconnected), captureKind_(0), pickKind_(0), playPosition_(0),
@@ -125,7 +126,10 @@ Window::Window(const std::string &dir)
     notifier_ = new QSocketNotifier(client_.eventFd(), QSocketNotifier::Read, this);
     connect(notifier_, SIGNAL(activated(int)), this, SLOT(eventsReady()));
     connect(&timer_, SIGNAL(timeout()), this, SLOT(tick()));
-    timer_.start(1000);
+    if (activationFd() >= 0) {
+        QSocketNotifier *activate = new QSocketNotifier(activationFd(), QSocketNotifier::Read, this);
+        connect(activate, SIGNAL(activated(int)), this, SLOT(activationReady()));
+    }
     selectScope();
     home();
     applySettings();
@@ -193,6 +197,8 @@ void Window::syncSystemMenu() {
                       bottom);
 }
 void Window::update() {
+    if (isVisible() && !closed_)
+        scheduleTick();
     updateSystemStatusIcon();
     if (editor_ && !editor_->isHidden())
         layoutEditor();
@@ -307,6 +313,7 @@ void Window::note(const std::string &s) {
 void Window::info(const QString &s) {
     notice_ = s;
     noticeUntil_ = now() + 7000;
+    scheduleTick();
     update();
 }
 void Window::platformError(const QString &s) {
@@ -383,6 +390,7 @@ void Window::updateSystemStatusIcon() {
         unread() != 0);
 }
 void Window::applySettings() {
+    scheduleTick();
     if (settingValue(settings_, "typing_sound").empty())
         typingPeers_.clear();
     client_.configure(clientSettings(settings_, storage_->accountDir() + "/cache", quiet_));
@@ -452,12 +460,26 @@ void Window::showEvent(QShowEvent *) {
     if (closedAt_ && settingNumber(settings_, "flip_lock_minutes") > 0 &&
         now() - closedAt_ >= (unsigned long)settingNumber(settings_, "flip_lock_minutes") * 60000)
         lock();
+    flushRoster();
+    scheduleTick();
+}
+void Window::releaseLight() {
+    if (lightOn_) {
+        platform_.setBacklight(false);
+        lightOn_ = false;
+    }
+}
+void Window::hideEvent(QHideEvent *event) {
+    QWidget::hideEvent(event);
+    releaseLight();
+    scheduleTick();
 }
 void Window::closeEvent(QCloseEvent *e) {
     e->ignore();
     minimize();
 }
 void Window::suspend() {
+    releaseLight();
     pin_ = QString::null;
     pinWrong_ = false;
     if (editSecret_)
@@ -472,6 +494,8 @@ void Window::resume() {
         return;
     lastActivity_ = now();
     lightOn_ = true;
+    flushRoster();
+    scheduleTick();
     markVisibleChatRead();
     if (!locked_ && editor_ && !editor_->isHidden())
         editor_->setFocus();
@@ -492,6 +516,7 @@ void Window::flipChanged(bool closed) {
         return;
     closed_ = closed;
     if (closed) {
+        releaseLight();
         if (editSecret_)
             editor_->setEchoMode(ZMultiLineEdit::Password);
         closedAt_ = now();
@@ -507,9 +532,11 @@ void Window::flipChanged(bool closed) {
                 (unsigned long)settingNumber(settings_, "flip_lock_minutes") * 60000)
             lock();
         closedAt_ = 0;
+        flushRoster();
         markVisibleChatRead();
         openDeferredMedia();
     }
+    scheduleTick();
     syncVideoVisibility();
     update();
 }
@@ -546,9 +573,50 @@ void Window::unlock() {
     syncVideoVisibility();
     update();
 }
-void Window::tick() {
+void Window::activationReady() {
     if (takeActivationRequest())
         resume();
+}
+static void sooner(int &delay, long remaining) {
+    if (remaining < 1)
+        remaining = 1;
+    if (delay < 0 || remaining < delay)
+        delay = remaining;
+}
+void Window::scheduleTick() {
+    const unsigned long ms = now();
+    int delay = -1;
+    if (isVisible() && !closed_) {
+        // The clock has minute resolution. Recording and the signal/battery
+        // icons have independent deadlines. Hidden windows need none of them.
+        sooner(delay, (60 - time(0) % 60) * 1000);
+        if (!locked_ && !fullScreenMedia() && !connectionProgressVisible())
+            sooner(delay, ms - indicatorsAt_ >= 5000 ? 1 : long(indicatorsAt_ + 5000 - ms));
+        if (!stack_.empty() && view().context == "recording" && capture_.busy())
+            sooner(delay, 1000);
+    }
+    if (closed_ && closedAt_ && !locked_) {
+        const int minutes = settingNumber(settings_, "flip_lock_minutes");
+        if (minutes > 0)
+            sooner(delay, long(closedAt_ + minutes * 60000UL - ms));
+    }
+    if (noticeUntil_)
+        sooner(delay, long(noticeUntil_ - ms));
+    if (tickerUntil_)
+        sooner(delay, long(tickerUntil_ - ms));
+    if (lightOn_ && !closed_ && !settingFlag(settings_, "manual_light")) {
+        const int seconds = settingNumber(settings_, "light_seconds");
+        if (seconds > 0)
+            sooner(delay, long(lastActivity_ + seconds * 1000UL - ms));
+    }
+    if (delay < 0) {
+        timer_.stop();
+    } else if (!timer_.isActive() || long(timerDue_ - ms) > delay) {
+        timerDue_ = ms + delay;
+        timer_.start(delay, true);
+    }
+}
+void Window::tick() {
     unsigned long ms = now();
     if (isVisible() && !closed_ && !locked_ && !fullScreenMedia() && !connectionProgressVisible()) {
         bool changed = systemChrome_->refreshClock();
@@ -567,29 +635,29 @@ void Window::tick() {
     if (closed_ && closedAt_ && settingNumber(settings_, "flip_lock_minutes") > 0 &&
         ms - closedAt_ >= (unsigned long)settingNumber(settings_, "flip_lock_minutes") * 60000)
         lock();
-    if (noticeUntil_ && ms >= noticeUntil_) {
+    if (noticeUntil_ && long(ms - noticeUntil_) >= 0) {
         noticeUntil_ = 0;
         notice_ = QString::null;
         update();
     }
-    if (tickerUntil_ && ms >= tickerUntil_) {
+    if (tickerUntil_ && long(ms - tickerUntil_) >= 0) {
         tickerUntil_ = 0;
         ticker_ = QString::null;
         update();
     }
     if (!settingFlag(settings_, "manual_light") && lightOn_ &&
         settingNumber(settings_, "light_seconds") > 0 &&
-        ms - lastActivity_ > (unsigned long)settingNumber(settings_, "light_seconds") * 1000) {
-        platform_.setBacklight(false);
-        lightOn_ = false;
+        ms - lastActivity_ >= (unsigned long)settingNumber(settings_, "light_seconds") * 1000) {
+        releaseLight();
     }
-    if (!stack_.empty() && view().context == "recording" && capture_.busy()) {
+    if (isVisible() && !closed_ && !stack_.empty() && view().context == "recording" && capture_.busy()) {
         QString state = u("Запись: ") + number(capture_.durationSeconds()) + u(" с");
         if (view().status != state) {
             view().status = state;
             update();
         }
     }
+    scheduleTick();
 }
 void Window::inputStateChanged(int windowId, bool active) {
     inputIndicator_->activate(windowId, active);
@@ -650,13 +718,14 @@ void Window::keyPressEvent(QKeyEvent *e) {
 }
 void Window::key(int code) {
     lastActivity_ = now();
-    if (!lightOn_) {
-        platform_.setBacklight(true);
-        lightOn_ = true;
-    }
     if (code == KEYCODE_END) {
         minimize();
         return;
+    }
+    if (!lightOn_) {
+        platform_.setBacklight(true);
+        lightOn_ = true;
+        scheduleTick();
     }
     if (locked_) {
         std::string pin = settingValue(settings_, "lock_pin");

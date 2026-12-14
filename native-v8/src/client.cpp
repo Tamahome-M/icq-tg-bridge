@@ -1,6 +1,7 @@
 #include "client.h"
 #include "phone_number.h"
 #include "keepalive_timer.h"
+#include <limits.h>
 #include "oscar.h"
 #include "transport.h"
 #include "dns.h"
@@ -33,8 +34,15 @@ struct Guard {
 };
 void signalPipe(int fd) {
     char c = 1;
-    ssize_t ignored = ::write(fd, &c, 1);
-    (void)ignored;
+    // A full pipe is already readable. Retry an interrupted wakeup.
+    while (::write(fd, &c, 1) < 0 && errno == EINTR) {}
+}
+int untilDeadline(uint64_t deadline, int timeout) {
+    uint64_t now = monotonicMs();
+    if (deadline <= now)
+        return 0;
+    const int ms = int(std::min<uint64_t>(deadline - now, INT_MAX));
+    return timeout < 0 ? ms : std::min(ms, timeout);
 }
 void pipeDrain(int fd) {
     char b[64];
@@ -1431,7 +1439,6 @@ class Client::Impl : public Cancellation, public ReadWatch {
                             error(c.requestId, c.uin, e.what());
                         }
                     }
-                    uint64_t now = monotonicMs();
                     if (upload.fd >= 0) {
                         try {
                             uploadPart();
@@ -1443,10 +1450,14 @@ class Client::Impl : public Cancellation, public ReadWatch {
                             error(id, who, e.what());
                         }
                     }
+                    const uint64_t now = monotonicMs();
+                    uint64_t earliest = 0;
                     for (std::map<uint32_t, Pending>::iterator i = pending.begin();
                          i != pending.end();) {
                         uint32_t id = i->first;
                         bool expired = now >= i->second.deadline;
+                        if (!expired && (!earliest || i->second.deadline < earliest))
+                            earliest = i->second.deadline;
                         uint32_t who = i->second.command.uin;
                         ++i;
                         if (expired) {
@@ -1464,7 +1475,10 @@ class Client::Impl : public Cancellation, public ReadWatch {
                     p[2].fd = keepaliveFd();
                     p[2].events = POLLIN;
                     p[2].revents = 0;
-                    int n = poll(p, 3, socket.buffered() || have || upload.fd >= 0 ? 0 : 500);
+                    int timeout = socket.buffered() || have || upload.fd >= 0 ? 0 : pingTimer.timeoutMs();
+                    if (earliest)
+                        timeout = untilDeadline(earliest, timeout);
+                    int n = poll(p, 3, timeout);
                     if (n < 0 && errno != EINTR)
                         throw Error(strerror(errno));
                     if (p[2].revents)
@@ -1507,7 +1521,8 @@ class Client::Impl : public Cancellation, public ReadWatch {
                     p.fd = wake[0];
                     p.events = POLLIN;
                     p.revents = 0;
-                    poll(&p, 1, 250);
+                    if (poll(&p, 1, untilDeadline(end, -1)) < 0 && errno != EINTR)
+                        return;
                     if (p.revents)
                         pipeDrain(wake[0]);
                 }

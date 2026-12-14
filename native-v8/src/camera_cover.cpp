@@ -52,10 +52,11 @@ struct CameraCover::Api {
 CameraCover::CameraCover(int seconds)
     : QObject(0), api_(0), client_(0), constructed_(false), created_(false), ready_(false),
       waiting_(false), shown_(false), lost_(false), recording_(false), pending_(false),
-      stopping_(false), starting_(false), panelFailed_(false), sentFrame_(false),
+      stopping_(false), starting_(false), panelFailed_(false), sentFrame_(false), configured_(false),
       source_("-"), cliState_("-"), failure_(0), width_(0), height_(0), format_(0),
       previewWidth_(0), previewHeight_(0),
-      limit_(seconds), lastPress_(0), lastSend_(0), lastAck_(0) {}
+      limit_(seconds), lastPress_(0), lastSend_(0), lastAck_(0),
+      controlsSecond_(-2), misses_(0), retries_(0) {}
 CameraCover::~CameraCover() {
     close();
     delete api_;
@@ -169,6 +170,8 @@ void CameraCover::close() {
         client_ = 0;
     }
     ready_ = waiting_ = shown_ = lost_ = pending_ = starting_ = sentFrame_ = false;
+    configured_ = false;
+    controlsSecond_ = -2;
     if (created_) {
         api_->detach(share_);
         api_->destroy(share_);
@@ -182,12 +185,14 @@ void CameraCover::close() {
     frame_ = QPixmap();
 }
 void CameraCover::sessionReady() {
-    if (lost_)
+    if (lost_ || ready_)
         return;
     cliState_ = "ready";
     std::fprintf(stderr, "Camera: CLI session ready\n");
     ready_ = true;
     shown_ = waiting_ = pending_ = sentFrame_ = false;
+    configured_ = false;
+    controlsSecond_ = -2;
     lastSend_ = -500;
 }
 void CameraCover::message(int code, int) {
@@ -195,6 +200,7 @@ void CameraCover::message(int code, int) {
         return;
     if (code == Painted && waiting_) {
         waiting_ = false;
+        configured_ = true;
         if (sentFrame_) {
             if (!shown_)
                 std::fprintf(stderr, "Camera: first CLI frame acknowledged\n");
@@ -240,6 +246,11 @@ QString CameraCover::status() const {
         before.sprintf("  prev=%dx%d", previewWidth_, previewHeight_);
         details += before;
     }
+    if (misses_ || retries_) {
+        QString counts;
+        counts.sprintf("  skip=%d retry=%d", misses_, retries_);
+        details += counts;
+    }
     return QString::fromUtf8("Камера V8  ") + details;
 }
 QString CameraCover::failure() const {
@@ -252,6 +263,12 @@ bool CameraCover::fail(const char *reason) {
     return false;
 }
 bool CameraCover::tick(void *model, bool recording) {
+    if (!model) {
+        // Losing sight of GlobalModel for a tick is not a recorder stop.
+        // Do not restart the counter or dispatch a key to an unknown view.
+        recording = recording_;
+        pending_ = false;
+    }
     if (recording != recording_)
         pending_ = false;
     if (recording && !recording_) {
@@ -270,37 +287,50 @@ bool CameraCover::tick(void *model, bool recording) {
         panelTime_.start();
         if (!prepareFrame())
             return true;
-        bool copied = copyFrame(model);
-        drawControls(copied);
-        panelFailed_ = !panel_.present(frame_);
-        return true;
     }
-    int now = session_.elapsed();
-    if (starting_ && now - lastPress_ > 5000)
+    const bool closed = active();
+    int now = closed ? session_.elapsed() : 0;
+    if (closed && starting_ && now - lastPress_ > 5000)
         return fail("Запись не началась");
-    if (now - lastAck_ > (lost_ ? 500 : 5000)) {
+    if (closed && now - lastAck_ > (lost_ ? 500 : 5000)) {
         if (lost_)
             return fail("Экран закрыт системой");
         if (!ready_)
             return fail("Нет связи с экраном");
         return fail(sentFrame_ ? "Экран не подтвердил кадр" : "Нет кадра камеры");
     }
-    if (!ready_ || lost_ || (waiting_ && now - lastSend_ < 500))
+    if (closed && (!ready_ || lost_ || (waiting_ && now - lastSend_ < 500)))
         return true;
     bool copied = copyFrame(model);
+    if (copied)
+        lastFrame_.start();
+    else if (sentFrame_) {
+        // The recorder can briefly withdraw the VF while switching buffers.
+        // Keep the previous picture and its real ACK, never extend its lifetime.
+        ++misses_;
+        pending_ = false;
+        if (lastFrame_.elapsed() < 1200)
+            return true;
+    }
+    bool controlsChanged = drawControls(copied);
+    if (!closed) {
+        if (copied || controlsChanged)
+            panelFailed_ = !panel_.present(frame_, controlsChanged);
+        sentFrame_ = copied;
+        return true;
+    }
     if (!copied) {
         shown_ = pending_ = false;
-        if (now - lastSend_ < 500)
-            return true;
         cliState_ = "waiting";
     } else if (!shown_)
         cliState_ = "sent";
-    drawControls(copied);
-    // Do not paint directly on a shared QPixmap. Qt may detach its storage.
-    const int bytes = frame_.bytesPerLine();
-    for (int y = 0; y < Height; ++y)
-        std::memcpy(shared_.scanLine(y), frame_.scanLine(y), bytes);
-    if (!shown_) {
+    // Keep a stationary live preview acknowledged for the side key. A
+    // waiting image requires no further updates once acknowledged.
+    if (!updateSurface(controlsChanged) && !waiting_ && (!copied || now - lastAck_ < 700))
+        return true;
+    if (waiting_)
+        ++retries_;
+    if (!configured_) {
         send(Overlay, 0); // Ask openwindow to read camera_exdisplay.
         send(SelfTimer, 0);
         send(Metadata, 0);
@@ -313,6 +343,27 @@ bool CameraCover::tick(void *model, bool recording) {
     waiting_ = true;
     send(Frame, 0);
     return true;
+}
+
+bool CameraCover::updateSurface(bool controlsChanged) {
+    // Never paint on a shared QPixmap (Qt may detach it). The shell reads
+    // this surface asynchronously. Leave the static labels untouched.
+    const int pixel = frame_.depth() / 8;
+    bool changed = false;
+    for (int y = 0; y < Height; ++y) {
+        bool picture = y >= Top && y < Top + Side;
+        if (!picture && !controlsChanged && configured_)
+            continue;
+        int offset = picture && configured_ ? Left * pixel : 0;
+        int count = offset ? Side * pixel : frame_.bytesPerLine();
+        const unsigned char *src = frame_.scanLine(y) + offset;
+        unsigned char *dst = shared_.scanLine(y) + offset;
+        if (!configured_ || std::memcmp(dst, src, count)) {
+            std::memcpy(dst, src, count);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 namespace {
@@ -480,7 +531,13 @@ bool CameraCover::copyFrame(void *model) {
         source_ = pixmap ? "bad-pixmap" : "bad-image";
     return ok;
 }
-void CameraCover::drawControls(bool hasFrame) {
+bool CameraCover::drawControls(bool hasFrame) {
+    int secs = recording_ ? elapsed_.elapsed() / 1000 : -1;
+    if (secs > limit_)
+        secs = limit_;
+    if (secs == controlsSecond_ && hasFrame == sentFrame_)
+        return false;
+    controlsSecond_ = secs;
     QPainter p(&frame_);
     QFont font = p.font();
     font.setPixelSize(18);
@@ -494,9 +551,6 @@ void CameraCover::drawControls(bool hasFrame) {
         p.drawText(Left, Top, Side, Side, Qt::AlignCenter, uiText("Жду кадр…"));
     }
     if (recording_) {
-        int secs = elapsed_.elapsed() / 1000;
-        if (secs > limit_)
-            secs = limit_;
         QString timer;
         timer.sprintf("0:%02d / 0:%02d", secs, limit_);
         p.drawText(12, 14, Width - 12, 34, Qt::AlignCenter, timer);
@@ -513,5 +567,6 @@ void CameraCover::drawControls(bool hasFrame) {
         p.drawText(0, Top + Side + 4, Width, 32, Qt::AlignCenter,
                    uiText(recording_ ? "Стоп и отправка" :
                           active() ? "Боковая • Старт" : "Центр • Старт"));
+    return true;
 }
 } // namespace tmm
