@@ -198,7 +198,8 @@ class VoiceCapture {
     unsigned error_, frames_;
 };
 CaptureController::CaptureController(QObject *p)
-    : QObject(p), window_(0), dialog_(0), videoUi_(0), coverFailed_(false), originalOrientation_(false), busy_(false),
+    : QObject(p), window_(0), dialog_(0), videoUi_(0), coverFailed_(false), originalOrientation_(false),
+      waitingForLease_(false), pendingCompact_(false), pendingClosed_(false), busy_(false),
       cancelled_(false), cameraLibrary_(0),
       cameraEngineLibrary_(0), globalModel_(0), recorderVtable_(0), setVideoLength_(0),
       voice_(0), size_("480x640"), encoding_("jpeg"), voiceBitrate_(6700),
@@ -206,6 +207,8 @@ CaptureController::CaptureController(QObject *p)
     connect(&timer_, SIGNAL(timeout()), this, SLOT(poll()));
 }
 CaptureController::~CaptureController() {
+    if (waitingForLease_)
+        discardPendingCamera();
     cancel();
     timer_.stop();
     delete voice_;
@@ -271,8 +274,15 @@ void CaptureController::recordVideo(const QString &path, int seconds, bool useCo
     coverStatus_ = QString::null;
     originalOrientation_ = false;
     camera(path, true, seconds, useCover, compact);
+    if (!waitingForLease_)
+        emit videoDialogClosed();
 }
 bool CaptureController::setCoverClosed(bool closed) {
+    if (waitingForLease_) {
+        pendingClosed_ = closed;
+        return true;
+    }
+    pendingClosed_ = false;
     if (!videoUi_ || cancelled_)
         return false;
     if (!videoUi_->setCoverClosed(closed)) {
@@ -317,8 +327,17 @@ void CaptureController::stop() {
         std::fprintf(stderr, "Voice recording: stop requested at %u AMR frames\n",
                      voice_->frames());
         voice_->stop();
-    } else if (dialog_)
+    } else if (dialog_ || waitingForLease_)
         cancel();
+}
+void CaptureController::discardPendingCamera() {
+    timer_.stop();
+    waitingForLease_ = pendingClosed_ = false;
+    lidLease_.release();
+    unlink(destination_.local8Bit().data());
+    destination_ = QString::null;
+    busy_ = false;
+    videoSeconds_ = 0;
 }
 void CaptureController::cancel() {
     if (!busy_)
@@ -326,6 +345,11 @@ void CaptureController::cancel() {
     if (dialog_ && dialog_->result() == QDialog::Accepted)
         return; // A late AM/background notification cannot discard a saved shot.
     cancelled_ = true;
+    if (waitingForLease_) {
+        discardPendingCamera();
+        emit cancelled();
+        return;
+    }
     if (videoUi_)
         videoUi_->setCoverClosed(false);
     if (voice_)
@@ -335,6 +359,19 @@ void CaptureController::cancel() {
     }
 }
 void CaptureController::poll() {
+    if (waitingForLease_) {
+        int elapsed = leaseStart_.elapsed();
+        if (lidLease_.waiting()) {
+            if (elapsed >= 0 && elapsed < 3000)
+                return;
+            lidLease_.release();
+        }
+        timer_.stop();
+        waitingForLease_ = false;
+        openCamera(true, true, pendingCompact_);
+        emit videoDialogClosed();
+        return;
+    }
     if (voice_ && voice_->done()) {
         timer_.stop();
         unsigned code = voice_->error(), frames = voice_->frames();
@@ -358,6 +395,10 @@ void CaptureController::poll() {
         return;
     }
     if (dialog_ && videoSeconds_ && !cancelled_) {
+        if (pendingClosed_ && !setCoverClosed(true)) {
+            cancel();
+            return;
+        }
         if (videoUi_ && !videoUi_->pollCover()) {
             coverFailed_ = true;
             cancel();
@@ -433,10 +474,28 @@ void CaptureController::camera(const QString &path, bool video, int seconds, boo
     destination_ = path;
     duration_ = 0;
     videoSeconds_ = video ? (seconds < 1 ? 1 : seconds > 30 ? 30 : seconds) : 0;
+    pendingClosed_ = false;
+    if (video && useCover && lidLease_.request() && lidLease_.waiting()) {
+        // Wait without blocking the GUI. Keep the destination busy across
+        // this interval, including any lid, cancel or shutdown event.
+        pendingCompact_ = compact;
+        waitingForLease_ = true;
+        leaseStart_.start();
+        timer_.start(25);
+        return;
+    }
+    openCamera(video, useCover, compact);
+}
+void CaptureController::openCamera(bool video, bool useCover, bool compact) {
+    const QString path = destination_;
+    if (video && useCover)
+        std::fprintf(stderr, "Camera: lid CPU profile before opening: %s\n",
+                     lidLease_.held() ? "watcher acknowledged" : "no acknowledgement");
     typedef QDialog *(*Create)(int, int, QWidget *, const char *, bool, bool, const char *);
     dialog_ = fn<Create>(dlsym(cameraLibrary_, "CreateCameraDlg"))(
         video ? 2 : 1, 4 * 1024 * 1024, window_, "telemotomax-camera", true, false, 0);
     if (!dialog_) {
+        lidLease_.release();
         busy_ = false;
         unlink(path.local8Bit().data());
         destination_ = QString::null;
@@ -450,6 +509,7 @@ void CaptureController::camera(const QString &path, bool video, int seconds, boo
     if (!cameraUi.valid() || (video && !cameraUi.setVideoSize(cameraLibrary_, compact))) {
         cameraUi.detach();
         fn<void (*)(void *)>(dlsym(cameraLibrary_, "DestroyCameraDlg"))(dialog_);
+        lidLease_.release();
         dialog_ = 0;
         busy_ = false;
         videoSeconds_ = 0;
@@ -496,6 +556,7 @@ void CaptureController::camera(const QString &path, bool video, int seconds, boo
     QDialog *completed = dialog_;
     dialog_ = 0;
     fn<void (*)(void *)>(dlsym(cameraLibrary_, "DestroyCameraDlg"))(completed);
+    lidLease_.release();
     std::fprintf(stderr, "Camera %s: native dialog destroyed\n", video ? "video" : "photo");
     videoSeconds_ = 0;
     if (ok && video) {

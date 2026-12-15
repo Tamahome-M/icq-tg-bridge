@@ -21,6 +21,7 @@ class CameraCover : public QObject {
     bool active() const;
     // Keep the inner notice stable across startup, flips and missing frames.
     bool outerOnly() const { return active() || !panelFailed_; }
+    void framePublished() { freshFrame_ = true; }
     bool tick(void *model, bool recording);
     QString status() const;
     QString failure() const;
@@ -54,7 +55,7 @@ class CameraCover : public QObject {
     bool constructed_, created_, ready_, waiting_, shown_, lost_;
     bool recording_, pending_, stopping_, starting_;
     bool panelFailed_, sentFrame_, configured_;
-    bool checkedIndicators_, indicators_;
+    bool checkedIndicators_, indicators_, freshFrame_;
     const char *source_, *cliState_, *failure_;
     int width_, height_, format_, previewWidth_, previewHeight_;
     int limit_, lastPress_, lastSend_, lastAck_, missingModelSince_;

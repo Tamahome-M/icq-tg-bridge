@@ -119,6 +119,7 @@ class Window : public QWidget {
     void captureReady(const QString &, const QString &);
     void captureError(const QString &);
     void captureCancelled();
+    void videoDialogClosed();
     void mediaFinished();
     void mediaReturn();
     void mediaPosition(unsigned int, unsigned int);
