@@ -79,6 +79,45 @@ class UiProbe {
         require(fwrite(data, 1, length, file) == length && !fclose(file),
                 "fixture payload written");
     }
+    static std::string box(const char *kind, const std::string &payload) {
+        const unsigned size = payload.size() + 8;
+        char header[4] = {char(size >> 24), char(size >> 16), char(size >> 8), char(size)};
+        return std::string(header, 4) + kind + payload;
+    }
+    static void recoveredVideos(Window &window, uint32_t target) {
+        const size_t before = submitted.size();
+        std::string tkhd(84, 0);
+        tkhd[77] = char(176);
+        tkhd[81] = char(144);
+        const std::string video = box("mdat", "frame") +
+            box("moov", box("trak", box("tkhd", tkhd) +
+                            box("mdia", box("hdlr", std::string(8, 0) + "vide"))));
+        std::string error;
+        const std::string clip = window.storage_->newCirclePath(target);
+        const std::string orphan = window.storage_->accountDir() + "/capture-12345-1.3gp";
+        require(atomicWrite(clip + ".captured", video, error) && atomicWrite(orphan, video, error),
+                "write stranded camera results before selecting the account");
+        require(window.selectScope(), "restart account with completed recordings");
+        window.openChat(target + 1, false);
+        require(window.view().kind == View::Chat && submitted.size() == before,
+                "unrelated chat does not receive either recording");
+        window.openChat(target, false);
+        require(window.view().kind == View::AttachmentReview && window.capturePath_ == clip &&
+                    window.view().rows.front().action == "circle-preview" && submitted.size() == before,
+                "original chat recovers staged recording at Preview without uploading");
+        require(choose(window, "back") && access(clip.c_str(), F_OK),
+                "cancel removes only the reviewed recording");
+        window.openChat(target + 1, false);
+        window.chatMenu();
+        require(choose(window, "circle-restore-legacy") && window.captureUin_ == target + 1 &&
+                    window.view().kind == View::AttachmentReview && window.capturePath_ != orphan &&
+                    submitted.size() == before,
+                "legacy clip needs explicit chat selection and still waits for Send");
+        const std::string assigned = window.capturePath_;
+        window.back();
+        require(access(orphan.c_str(), F_OK) && access(assigned.c_str(), F_OK),
+                "Cancel deletes the adopted recording");
+    }
     static bool choose(Window &window, const std::string &action) {
         for (size_t i = 0; i < window.view().rows.size(); ++i)
             if (window.view().rows[i].action == action) {
@@ -187,6 +226,7 @@ class UiProbe {
         setenv("MYSTUFF_DATA_PATH", "/state/phone", 1);
         const std::string cache = window.storage_->accountDir() + "/cache/";
         require(ensureDirectory(cache, error), "real account media cache");
+        recoveredVideos(window, 1000001);
         ContactRecord contact;
         contact.uin = 1000001;
         contact.name = "Сергей";
@@ -387,19 +427,19 @@ class UiProbe {
         window.rebuildChat();
         window.view().selected = window.view().rows.size() - 1;
         before = submitted.size();
-        window.activateMedia(Row(QString::null, "video-menu", contact.uin));
+        window.activate(Row(QString::null, "video-menu", contact.uin));
         require(window.view().context == "video-choice" && window.view().rows.size() == 2 &&
                     window.view().rows[1].text == uiText("Смотреть в браузере") &&
                     submitted.size() == before,
                 "Java video submenu appears before requesting any video bytes");
-        window.activateMedia(window.view().rows[0]);
+        window.activate(window.view().rows[0]);
         require(submitted.back().type == Command::Video && window.view().context == "transfer",
                 "Watch closes the chooser and starts the selected video's download");
         window.back();
         window.notice_ = QString::null;
         for (unsigned rotation = 0; rotation < 3; ++rotation) {
             window.settings_.setInt("video_rotate", rotation);
-            window.requestMedia(2);
+            window.requestMedia(2, window.selectedMessage());
             const Command videoRequest = submitted.back();
             require(videoRequest.type == Command::Video &&
                         videoRequest.mode == (rotation == 1   ? 0x20
@@ -420,7 +460,7 @@ class UiProbe {
         window.settings_.setInt("video_seconds", 3600);
         window.settings_.setInt("video_kbps", 1024);
         window.settings_.setInt("video_kb", 524288);
-        window.requestMedia(2);
+        window.requestMedia(2, window.selectedMessage());
         require(submitted.back().media[7] == 3600 && submitted.back().media[6] == 1024 &&
                     submitted.back().media[12] == 65535 && submitted.back().media[22] == 512 &&
                     submitted.back().media[23] == 1,
@@ -505,7 +545,7 @@ class UiProbe {
         window.chats_[target].messages.push_back(photo);
         window.rebuildChat();
         size_t before = submitted.size();
-        window.requestMedia(1);
+        window.requestMedia(1, window.selectedMessage());
         require(submitted.size() == before + 1 && submitted.back().type == Command::Photo,
                 "first photo open requests the bridge");
         const Command first = submitted.back();
@@ -534,7 +574,7 @@ class UiProbe {
         require(!window.fullScreenMedia(), "leaving photo restores the chat frame");
         require(window.picture_.isNull(), "closing a cached photo releases decoded pixels");
         before = submitted.size();
-        window.requestMedia(1);
+        window.requestMedia(1, window.selectedMessage());
         require(submitted.size() == before && window.view().kind == View::Picture &&
                     window.playPath_ == ready.path,
                 "reopening a photo reads the cache without submitting a download");
@@ -543,7 +583,7 @@ class UiProbe {
         window.chats_[target].messages.push_back(photo);
         window.rebuildChat();
         window.view().selected = 1;
-        window.requestMedia(1);
+        window.requestMedia(1, window.selectedMessage());
         ready.requestId = submitted.back().requestId;
         const std::string firstPath = ready.path;
         ready.path = cache + "media-photo-b.jpg";
@@ -553,13 +593,13 @@ class UiProbe {
         window.back();
         window.view().selected = 0;
         before = submitted.size();
-        window.requestMedia(1);
+        window.requestMedia(1, window.selectedMessage());
         require(submitted.size() == before && window.playPath_ == firstPath,
                 "viewing another photo preserves the earlier cached photo");
         window.back();
         unlink(firstPath.c_str());
         before = submitted.size();
-        window.requestMedia(1);
+        window.requestMedia(1, window.selectedMessage());
         require(submitted.size() == before + 1 && window.view().kind == View::Transfer,
                 "a cache file removed from disk is downloaded again");
         const unsigned cancelled = submitted.back().requestId;
@@ -577,7 +617,7 @@ class UiProbe {
                     window.view().rows[0].text.find("Video caption") >= 0 &&
                     window.chats_[target].messages[0].text == photo.text,
                 "video display hides its URL while preserving caption and original message");
-        window.requestMedia(2);
+        window.requestMedia(2, window.selectedMessage());
         const Command video = submitted.back();
         ready.requestId = video.requestId;
         ready.path = cache + "media-video.3gp";
@@ -588,7 +628,7 @@ class UiProbe {
         require(window.receivedDeferred_ && window.mediaCache_.owns(ready.path),
                 "complete background video is retained on disk without starting hardware playback");
         before = submitted.size();
-        window.requestMedia(2);
+        window.requestMedia(2, window.selectedMessage());
         require(submitted.size() == before && window.receivedPath_ == ready.path,
                 "reopening complete video uses cache without requesting the bridge");
         window.nextVideo();

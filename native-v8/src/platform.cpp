@@ -81,20 +81,9 @@ bool launch(const QString &document) {
     static void *library = dlopen("libezxappbase.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!library)
         return false;
-    void *ctor = dlsym(library, "_ZN20AM_LauncherInterfaceC1EP7QObjectPKc"),
-         *dtor = dlsym(library, "_ZN20AM_LauncherInterfaceD1Ev"),
-         *open = dlsym(library, "_ZN20AM_LauncherInterface8autoOpenERK7QStringb");
-    if (!ctor || !dtor || !open)
-        return false;
-    // Exact V8 constructor initializes QObject and vptr only; no derived fields.
-    void *p = std::malloc(sizeof(QObject));
-    if (!p)
-        return false;
-    fn<void (*)(void *, QObject *, const char *)>(ctor)(p, 0, "telemotomax-launcher");
-    fn<void (*)(void *, const QString &, bool)>(open)(p, document, true);
-    fn<void (*)(void *)>(dtor)(p);
-    std::free(p);
-    return true;
+    // V8 autoOpen is static and serializes its QString to /AM/Launcher.
+    void *open = dlsym(library, "_ZN20AM_LauncherInterface8autoOpenERK7QStringb");
+    return open && fn<bool (*)(const QString &, bool)>(open)(document, true);
 }
 } // namespace
 Platform::Platform(QObject *p)

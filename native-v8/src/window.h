@@ -11,6 +11,7 @@
 #include "media.h"
 #include "capture.h"
 #include "media_cache.h"
+#include "chat_layout.h"
 #include <map>
 #include <set>
 #include <vector>
@@ -22,7 +23,6 @@ class UiProbe;
 class InputIndicator;
 class SystemMenu;
 class SystemChrome;
-struct ChatLayout;
 struct Row {
     QString text;
     std::string action;
@@ -166,7 +166,10 @@ class Window : public QWidget {
     QPixmap picture_, frame_, statusIcons_, messageIcons_, popupBackdrop_, infoAvatar_, splashLogo_;
     uint32_t infoAvatarUin_;
     std::vector<ContactRecord> contacts_;
+    // Positions from the latest SSI roster. Search/identity results may be appended later.
+    std::map<uint32_t, size_t> rosterContacts_;
     std::map<uint32_t, ChatState> chats_;
+    std::multimap<uint32_t, std::string> recoveredCircles_;
     std::set<uint32_t> typingPeers_;
     std::vector<View> stack_;
     std::vector<EditorState> editorParents_;
@@ -203,7 +206,7 @@ class Window : public QWidget {
     bool consumeJavaMenu(const Event &);
     void continueJavaPrivacySave();
     bool activateSettings(const Row &);
-    bool activateMedia(const Row &);
+    bool activateMedia(const Row &, const MessageRecord *);
     bool mediaKey(int);
     bool javaKey(int);
     void startVoiceRecording();
@@ -230,6 +233,7 @@ class Window : public QWidget {
     void phonebookPage(uint32_t offset);
     void showPhonebook(const Event &);
     void phoneActions(const QString &name, const std::string &number);
+    size_t contactPosition(uint32_t) const;
     ContactRecord *contact(uint32_t);
     const MessageRecord *selectedMessage() const;
     void edit(const QString &, const std::string &, const std::string &, uint32_t uin = 0,
@@ -258,7 +262,7 @@ class Window : public QWidget {
     void requestExit();
     void files(const std::string &, const std::string &);
     void loadFiles();
-    void requestMedia(unsigned kind, unsigned photoIndex = 0);
+    void requestMedia(unsigned kind, const MessageRecord *, unsigned photoIndex = 0);
     bool openCachedMedia(const Command &, const std::string &purpose);
     void showMedia(const Event &);
     void nextVideo();
@@ -267,9 +271,10 @@ class Window : public QWidget {
     void openDeferredMedia();
     void upload(const std::string &, unsigned, uint32_t);
     void attachmentMenu(uint32_t);
-    void reviewAttachment(const std::string &, unsigned, uint32_t, bool);
+    void reviewAttachment(const std::string &, unsigned, uint32_t, bool, bool recovered = false);
+    void restoreCircle(uint32_t, bool legacy);
     void showAttachmentReview();
-    void discardAttachment();
+    void discardAttachment(bool keepCircle = false);
     void previewAttachment();
     void completeAttachment(bool, const QString &);
     void retireTransfers();
@@ -291,9 +296,11 @@ class Window : public QWidget {
     QString name(uint32_t) const;
     QString status(uint32_t) const;
     QString messageText(const MessageRecord &) const;
+    QString messageText(const MessageRecord &, QString header) const;
     QString messageHeader(const MessageRecord &) const;
     const MessageRecord *rowMessage(const View &, const Row &) const;
-    ChatLayout layoutMessage(const View &, const Row &) const;
+    mutable ChatLayoutCache chatLayouts_;
+    const ChatLayout &layoutMessage(const MessageRecord &) const;
     int rowHeight(const Row &) const;
     bool systemMenuVisible() const;
     void syncSystemMenu();

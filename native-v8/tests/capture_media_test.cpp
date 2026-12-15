@@ -1,9 +1,10 @@
-#include "capture_media.h"
+#include "camera_video_fixture.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <unistd.h>
 #include <cstdlib>
+#include <vector>
 static void put32(FILE *f, unsigned n) {
     for (int i = 3; i >= 0; --i)
         std::fputc((n >> (i * 8)) & 255, f);
@@ -66,12 +67,13 @@ static void orientation(const char *path, unsigned version, bool cif = false) {
     put32(f, size - 12);
     assert(!std::fclose(f));
     unsigned char before[512], after[512];
-    assert(contents(path, before) == size);
+    bool truncated;
+    assert(contents(path, before) == size && tmm::hasCompleteCameraVideo(path, truncated) && !truncated);
     unsigned width = 0, height = 0;
-    assert(tmm::orientCapturedVideo(path, false, width, height));
+    assert(copyCameraFixture(path, false, width, height));
     assert(width == 352 && height == 288);
     assert(contents(path, after) == size && !std::memcmp(before, after, size));
-    assert(tmm::orientCapturedVideo(path, true, width, height));
+    assert(copyCameraFixture(path, true, width, height));
     assert(contents(path, after) == size && !std::memcmp(before, after, pos));
     assert(!std::memcmp(before + pos + 32, after + pos + 32, size - pos - 32));
     const unsigned char *m = after + pos;
@@ -85,17 +87,18 @@ static void orientation(const char *path, unsigned version, bool cif = false) {
         assert(m[4] == 255 && m[5] == 255 && m[12] == 0 && m[13] == 1);
         assert(m[24] == 0 && m[25] == 0 && m[28] == 1 && m[29] == 96);
     }
-    assert(tmm::orientCapturedVideo(path, true, width, height));
+    assert(copyCameraFixture(path, true, width, height));
     assert(contents(path, after) == size && !std::memcmp(before, after, size));
     f = std::fopen(path, "r+b");
     assert(f && !std::fseek(f, pos + 8, SEEK_SET));
     put32(f, 42); // invalid perspective component
     assert(!std::fclose(f));
     assert(contents(path, before) == size);
-    assert(!tmm::orientCapturedVideo(path, true, width, height));
+    assert(!copyCameraFixture(path, true, width, height));
     assert(contents(path, after) == size && !std::memcmp(before, after, size));
     assert(!truncate(path, size - 1));
-    assert(!tmm::orientCapturedVideo(path, true, width, height));
+    assert(!tmm::hasCompleteCameraVideo(path, truncated) && truncated);
+    assert(!copyCameraFixture(path, true, width, height));
 }
 static void movie(const char *p, unsigned version, unsigned timescale, unsigned long long duration,
                   bool extended) {
@@ -119,17 +122,53 @@ static void movie(const char *p, unsigned version, unsigned timescale, unsigned 
     put32(f, duration);
     assert(!std::fclose(f));
 }
+// Put the first eight bytes of the matrix at the end of the writer's
+// first block. Check the immutable firmware buffer and both output blocks.
+static void splitMatrix(const char *path) {
+    FILE *f = std::fopen(path, "wb");
+    assert(f);
+    const unsigned pad = 8120, trackSize = 8 + 8 + 40 + 44 + 28;
+    box(f, "free", pad);
+    for (unsigned i = 8; i < pad; ++i)
+        std::fputc('F', f);
+    box(f, "moov", 8 + trackSize);
+    track(f, "vide", 0, false);
+    assert(!std::fclose(f));
+    std::vector<unsigned char> bytes(pad + 8 + trackSize);
+    f = std::fopen(path, "rb");
+    assert(f && std::fread(&bytes[0], 1, bytes.size(), f) == bytes.size() && !std::fclose(f));
+    std::vector<unsigned char> original(bytes), written(bytes.size());
+    FILE *source = fmemopen(&bytes[0], bytes.size(), "rb");
+    tmm::CameraVideoInfo info;
+    assert(source && tmm::saveCameraVideo(source, bytes.size(), path, true, info));
+    assert(!std::fclose(source) && info.orientationKnown && info.width == 352 && bytes == original);
+    f = std::fopen(path, "rb");
+    assert(f && std::fread(&written[0], 1, written.size(), f) == written.size() && !std::fclose(f));
+    const unsigned matrix = pad + 64;
+    assert(matrix < 8192 && matrix + 32 > 8192);
+    assert(!std::memcmp(&written[0], &bytes[0], matrix));
+    assert(!std::memcmp(&written[matrix + 32], &bytes[matrix + 32], written.size() - matrix - 32));
+    assert(written[matrix] == 255 && written[matrix + 16] == 255 && written[matrix + 24] == 1);
+    bytes[matrix + 8] = 42; // Unknown perspective. Save every original byte.
+    source = fmemopen(&bytes[0], bytes.size(), "rb");
+    assert(source && tmm::saveCameraVideo(source, bytes.size(), path, true, info));
+    assert(!std::fclose(source) && !info.orientationKnown);
+    f = std::fopen(path, "rb");
+    assert(f && std::fread(&written[0], 1, written.size(), f) == written.size() && !std::fclose(f));
+    assert(written == bytes);
+}
 int main(int argc, char **argv) {
     char path[] = "/tmp/tmm-media-meta-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
     close(fd);
+    splitMatrix(path);
     orientation(path, 0);
     orientation(path, 1);
     orientation(path, 0, true); // V8 CIF stream presented at 320x240
     movie(path, 0, 1000, 12345, false);
     unsigned w, h;
-    assert(!tmm::orientCapturedVideo(path, true, w, h));
+    assert(!copyCameraFixture(path, true, w, h));
     assert(tmm::captureDuration(path) == 13);
     movie(path, 1, 1000, 30000, true);
     assert(tmm::captureDuration(path) == 30);

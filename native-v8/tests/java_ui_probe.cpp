@@ -17,6 +17,8 @@
 #include <ZKeyDef.h>
 #include <ZMultiLineEdit.h>
 #include <qapplication.h>
+#include <qcopchannel_qws.h>
+#include <qdatastream.h>
 #include <qpainter.h>
 #include <qpixmap.h>
 #include <qtimer.h>
@@ -32,6 +34,25 @@ static std::vector<tmm::Command> submitted;
 // Exercise the actual platform adapter. Intercept only the final two firmware
 // calls so this test cannot dial a number or write a handset contact.
 static std::string calledNumber;
+class LauncherProbe : public QCopChannel {
+  public:
+    QString document;
+    unsigned opens;
+    LauncherProbe() : QCopChannel("/AM/Launcher"), opens(0) {}
+    void receive(const QCString &command, const QByteArray &data) {
+        if (command == "autoOpen") {
+            QDataStream stream(data, IO_ReadOnly);
+            stream >> document;
+            ++opens;
+        }
+    }
+    void drain() {
+        for (unsigned i = 0; i < 20; ++i) {
+            qApp->processEvents();
+            usleep(1000);
+        }
+    }
+};
 static QString savedNumber, savedName;
 static QWidget *savedParent;
 static void observeDial(const char *number) {
@@ -550,6 +571,25 @@ class UiProbe {
         changed.cookie = 435;
         changed.silent = true;
         w.incoming(changed);
+        choose(w, "copy-message");
+        require(w.copied() == QString::fromUtf8(m.text.c_str()),
+                "Copy keeps the selected message when a new message arrives");
+        chat(w, m);
+        w.chatMenu();
+        w.incoming(changed);
+        choose(w, "quote-select");
+        require(w.quoteId_ == m.nativeId && w.quoteText_ == m.text,
+                "server quote keeps the original message id and text");
+        chat(w, m);
+        w.chatMenu();
+        w.incoming(changed);
+        choose(w, "discussion");
+        require(!submitted.empty() && submitted.back().type == Command::Discussion &&
+                    submitted.back().uin == m.discussionUin && submitted.back().nativeId == m.nativeId,
+                "discussion command keeps the selected post and thread");
+        chat(w, m);
+        w.chatMenu();
+        w.incoming(changed);
         choose(w, "reply");
         require(w.reply_.nativeId == m.nativeId, "popup reply target survives incoming event");
         w.editor_->setText(uiText("Привет"));
@@ -620,6 +660,8 @@ class UiProbe {
             else
                 chat(w, m);
             w.messageMenu();
+            if (!page)
+                w.incoming(changed);
             submitted.clear();
             choose(w, "photo");
             require(w.view().context == "photo-album" && w.view().rows.size() == 3 &&
@@ -636,6 +678,44 @@ class UiProbe {
             w.mediaRequests_.clear();
             reset(w);
         }
+        m = message(id, 2);
+        m.token = std::string(16, 'v');
+        m.url = "http://example.test/original-video";
+        m.nativeId = std::string(8, 'v');
+        chat(w, m);
+        w.chatMenu();
+        w.incoming(changed);
+        choose(w, "video-menu");
+        require(w.view().context == "video-choice" && w.view().messages.size() == 1 &&
+                    w.view().messages[0].url == m.url,
+                "video choices keep the selected message and browser URL");
+        changed.cookie++;
+        w.incoming(changed);
+        submitted.clear();
+        choose(w, "video");
+        require(submitted.size() == 1 && submitted.back().type == Command::Video &&
+                    submitted.back().token == m.token && submitted.back().nativeId == m.nativeId,
+                "Watch preserves the original token through both menus");
+        chat(w, m);
+        w.activateSelected();
+        changed.cookie++;
+        w.incoming(changed);
+        LauncherProbe launcher;
+        launcher.drain();
+        choose(w, "video-browser");
+        launcher.drain();
+        require(launcher.opens == 1 && launcher.document == QString::fromLatin1(m.url.c_str()) &&
+                    w.view().kind == View::Chat,
+                "firmware launcher receives the selected URL from the video menu");
+        require(!w.platform_.openUrl("invalid-url") && !w.platform_.openFile("/nonexistent/clip"),
+                "unsupported links and missing files report failure");
+        launcher.drain();
+        require(launcher.opens == 1, "idle and rejected media produce no launcher commands");
+        require(w.platform_.openFile("/work/messages.png"), "registered firmware file handoff");
+        launcher.drain();
+        require(launcher.opens == 2 && launcher.document == "/work/messages.png",
+                "firmware launcher receives the local file path");
+        reset(w);
         w.quoteId_.clear();
         chat(w, message(id));
         w.chatMenu();
@@ -1382,6 +1462,113 @@ class UiProbe {
             "discussion continuation appends older context in its thread without opening a chat");
         reset(w);
     }
+    static void indexedRoster(Window &w) {
+        reset(w);
+        const uint32_t id = 1001800;
+        Event update(Event::Roster);
+        ContactRecord peer;
+        peer.uin = id;
+        peer.groupId = 71;
+        peer.name = "indexed";
+        peer.inRoster = true;
+        update.contacts.push_back(peer);
+        ContactRecord privacy = peer;
+        privacy.type = 3;
+        update.contacts.push_back(privacy);
+        ContactRecord group;
+        group.type = 1;
+        group.groupId = 71;
+        group.name = "After contacts";
+        update.contacts.push_back(group);
+        w.consume(update);
+        Event presence(Event::Presence);
+        presence.uin = id;
+        presence.status = 0;
+        w.consume(presence);
+        require(w.contact(id) && w.contact(id)->group == group.name &&
+                    w.contact(id)->privacy == 2 && !w.contact(id)->status,
+                "SSI joins a later group, privacy and subsequent presence to the same peer");
+        group.name = "Renamed";
+        peer.name = "New alias";
+        update.contacts.clear();
+        update.contacts.push_back(group);
+        update.contacts.push_back(peer);
+        w.consume(update);
+        require(w.name(id) == uiText("New alias") && w.contact(id)->group == group.name &&
+                    !w.contact(id)->status && w.contact(id)->privacy == 2,
+                "indexed incremental changes retain status and privacy across a group rename");
+        update.contacts.clear();
+        peer.deleted = true;
+        update.contacts.push_back(peer);
+        w.consume(update);
+        require(w.contact(id)->deleted && !w.contact(id)->inRoster,
+                "indexed delete retires the existing peer");
+        reset(w);
+    }
+    static void evictReadChat(Window &w, uint32_t id) {
+        w.chats_[id].stamp = 0;
+        for (unsigned i = 1; i <= 9; ++i)
+            w.openChat(id + i, false);
+        require(!w.chats_[id].loaded && w.chats_[id].messages.empty(),
+                "opening newer read chats actually evicts the server page");
+    }
+    static void evictedHistory(Window &w) {
+        reset(w);
+        const uint32_t id = 1001700;
+        w.connectionState_ = Event::Online;
+        w.openChat(id, false);
+        w.history(true);
+        Event page(Event::History);
+        page.requestId = submitted.back().requestId;
+        page.uin = id;
+        page.offset = 17;
+        page.messages.push_back(message(id));
+        w.consume(page);
+        require(w.chats_[id].historyStarted && !w.chats_[id].historyMore,
+                "a completed server history has a final cursor before eviction");
+        evictReadChat(w, id);
+        w.openChat(id, false);
+        submitted.clear();
+        w.history(true);
+        require(submitted.size() == 1 && submitted.back().type == Command::History &&
+                    submitted.back().offset == 0 && !w.chats_[id].historyLoaded,
+                "reopened read chat starts at page zero after discarding a final page");
+
+        const uint32_t obsolete = submitted.back().requestId;
+        evictReadChat(w, id);
+        require(!w.pending_.count(obsolete) && !w.pendingUin_.count(obsolete),
+                "evicting a read chat retires its in-flight page");
+        w.openChat(id); // Empty again: start a fresh single-message preload.
+        uint32_t preload = submitted.back().requestId;
+        require(submitted.back().limit == 1 && preload != obsolete, "preload belongs to new visit");
+        w.history(true);
+        page.requestId = obsolete;
+        w.consume(page);
+        require(w.chats_[id].messages.empty() && !w.chats_[id].historyStarted &&
+                    w.pending_.count(preload) && w.chats_[id].historyQueued,
+                "old page cannot repopulate reopened chat or consume its queued request");
+        evictReadChat(w, id);
+        w.openChat(id, false);
+        w.history(true);
+        const uint32_t current = submitted.back().requestId;
+        page.requestId = preload;
+        w.consume(page);
+        Event error(Event::Error);
+        error.requestId = preload;
+        error.uin = id;
+        error.text = "obsolete preload";
+        w.consume(error);
+        require(submitted.back().type == Command::History && submitted.back().offset == 0 &&
+                    !w.pending_.count(preload) && !w.chats_[id].historyQueued &&
+                    w.chats_[id].historyRequest == current && w.chats_[id].messages.empty() &&
+                    w.notice_ != QString::fromLatin1("obsolete preload"),
+                "late preload success and error cannot affect the new first page");
+        page.requestId = current;
+        w.consume(page);
+        require(w.chats_[id].messages.size() == 1 && w.chats_[id].historyOffset == 17,
+                "current server page is accepted after eviction and reopen");
+        reset(w);
+    }
     static void paintChatList(Window &w, QPainter &p) {
         drawnListText = QString::null;
         paintedTexts.clear();
@@ -1534,6 +1721,22 @@ class UiProbe {
             }
         require(top == 1 && !bottom,
                 "service notice is drawn once at the top, without a bottom banner");
+        const ChatLayout *before = &w.layoutMessage(incoming);
+        w.layoutMessage(outgoing);
+        require(&w.layoutMessage(incoming) == before, "repeated paints reuse the visible row layout");
+        MessageRecord edited = incoming;
+        edited.text = "edited after the first paint";
+        const ChatLayout &after = w.layoutMessage(edited);
+        require(&after != before && !after.runs.empty() && after.runs.back().text.contains("paint"),
+                "changing a message invalidates its cached text layout");
+        w.repaint(false);
+        paintedTexts.clear();
+        observeListText = true;
+        w.repaint(0, 0, w.width(), 29, false);
+        observeListText = false;
+        require(!paintedTexts.empty(), "partial paint refreshes the status strip");
+        for (size_t i = 0; i < paintedTexts.size(); ++i)
+            require(paintedTexts[i].y < 29, "clock-only paint skips the conversation and footer");
         w.settings_.setBool("full_editor", true);
         w.edit(uiText("Сообщение"), "message", "draft", id);
         require(w.inputIndicator_->y() >= 29,
@@ -1722,6 +1925,8 @@ class UiProbe {
         emptyChatLoading(w, 1000001);
         chatStyleAndNotices(w, 1000001);
         systemPresence(w);
+        indexedRoster(w);
+        evictedHistory(w);
         scene(w, 1000001);
         fprintf(stderr, "JAVA UI PASS %u checks\n", checks_);
     }

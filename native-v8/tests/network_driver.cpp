@@ -50,6 +50,8 @@ extern "C" int __wrap_clock_gettime(clockid_t clock, timespec *out) {
 }
 
 static pthread_mutex_t sendFaultMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sendFaultRelease = PTHREAD_COND_INITIALIZER;
+static bool holdSendFailure = false;
 static unsigned sendFaultState = 0, sendsAfterFailure = 0, faultPrefixBytes = 0,
                 injectedSendFailures = 0;
 extern "C" ssize_t __real_send(int, const void *, size_t, int);
@@ -59,6 +61,8 @@ extern "C" ssize_t __wrap_send(int fd, const void *data, size_t size, int flags)
     if (state == 1)
         sendFaultState = 2;
     else if (state == 2) {
+        while (holdSendFailure)
+            pthread_cond_wait(&sendFaultRelease, &sendFaultMutex);
         sendFaultState = 3;
         ++injectedSendFailures;
     } else if (state == 3)
@@ -257,13 +261,18 @@ int main(int argc, char **argv) {
                 std::cout << "{\"joined\":" << client.stopAndWait() << "}" << std::endl;
                 continue;
             }
-            if (line == "arm-send-failure" || line == "clear-send-failure" ||
+            if (line == "arm-send-failure" || line == "release-send-failure" ||
+                line == "clear-send-failure" ||
                 line == "send-fault-count") {
                 pthread_mutex_lock(&sendFaultMutex);
                 if (line == "arm-send-failure") {
                     sendFaultState = 1;
+                    holdSendFailure = true;
                     sendsAfterFailure = 0;
                     faultPrefixBytes = injectedSendFailures = 0;
+                } else if (line == "release-send-failure") {
+                    holdSendFailure = false;
+                    pthread_cond_signal(&sendFaultRelease);
                 } else if (line == "clear-send-failure")
                     sendFaultState = 0;
                 unsigned count = sendsAfterFailure, prefix = faultPrefixBytes,
@@ -318,6 +327,10 @@ int main(int argc, char **argv) {
                       << std::endl;
         }
     }
+    pthread_mutex_lock(&sendFaultMutex);
+    holdSendFailure = false;
+    pthread_cond_signal(&sendFaultRelease);
+    pthread_mutex_unlock(&sendFaultMutex);
     client.stop();
     return 0;
 }

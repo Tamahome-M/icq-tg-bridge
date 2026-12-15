@@ -31,9 +31,7 @@ static std::string captureFile(const Storage &storage, unsigned kind) {
     static unsigned serial;
     char suffix[80];
     snprintf(suffix, sizeof(suffix), "/capture-%lu-%u%s", (unsigned long)time(0), ++serial,
-             kind == 1   ? ".jpg"
-             : kind == 2 ? ".3gp"
-                         : ".amr");
+             kind == 1 ? ".jpg" : ".amr");
     return storage.accountDir() + suffix;
 }
 void Window::beginCapture(unsigned kind, uint32_t target) {
@@ -63,7 +61,11 @@ void Window::beginCapture(unsigned kind, uint32_t target) {
         push(recorder);
         return;
     }
-    const std::string path = captureFile(*storage_, kind);
+    const std::string path = kind == 2 ? storage_->newCirclePath(target) : captureFile(*storage_, kind);
+    if (path.empty()) {
+        info(u("Файл недоступен или пуст"));
+        return;
+    }
     platform_.stopNotificationSound();
     player_.stop();
     if (kind == 1)
@@ -189,12 +191,11 @@ bool Window::mediaKey(int code) {
     update();
     return true;
 }
-bool Window::activateMedia(const Row &chosen) {
+bool Window::activateMedia(const Row &chosen, const MessageRecord *m) {
     Row r = chosen;
     std::string action = r.action;
     uint32_t id = r.uin ? r.uin : view().uin;
     if (action == "photo") {
-        const MessageRecord *m = selectedMessage();
         if (m && m->kind == 1 && m->token.size() > 16) {
             View album(View::Choice, u("Показать фото"));
             album.context = "photo-album";
@@ -208,20 +209,20 @@ bool Window::activateMedia(const Row &chosen) {
                         "album-photo", m->uin, i));
             push(album);
         } else
-            requestMedia(1);
+            requestMedia(1, m);
         return true;
     }
     if (action == "album-photo") {
-        requestMedia(1, r.value);
+        requestMedia(1, m, r.value);
         return true;
     }
     if (action == "video-menu") {
-        const MessageRecord *m = selectedMessage();
         if (!m)
             return true;
         View choices(View::Choice, u("Смотреть видео"));
         choices.context = "video-choice";
         choices.uin = m->uin;
+        choices.messages.push_back(*m);
         if (!m->token.empty())
             choices.rows.push_back(Row(u("Смотреть"), "video", m->uin));
         if (!m->url.empty())
@@ -231,22 +232,16 @@ bool Window::activateMedia(const Row &chosen) {
         return true;
     }
     if (action == "video" || action == "voice" || action == "file") {
-        if (view().context == "video-choice")
-            back();
-        requestMedia(action == "video" ? 2 : action == "voice" ? 3 : 4);
+        requestMedia(action == "video" ? 2 : action == "voice" ? 3 : 4, m);
         return true;
     }
     if (action == "video-browser" || action == "audio-browser") {
-        const MessageRecord *message = selectedMessage();
-        std::string url = message ? message->url : "";
-        if (view().context == "video-choice")
-            back();
+        const std::string url = m ? m->url : "";
         if (!url.empty())
             openUrl(url);
         return true;
     }
     if (action == "urls") {
-        const MessageRecord *m = selectedMessage();
         if (!m)
             return true;
         const std::vector<std::string> links = javaMessageUrls(m->text);
@@ -266,6 +261,10 @@ bool Window::activateMedia(const Row &chosen) {
         if (view().context == "url-choice")
             back();
         openUrl(url);
+        return true;
+    }
+    if (action == "circle-restore-legacy") {
+        restoreCircle(id, true);
         return true;
     }
     if (action == "capture-photo" || action == "capture-voice" || action == "capture-video") {

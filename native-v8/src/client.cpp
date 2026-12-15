@@ -1,4 +1,5 @@
 #include "client.h"
+#include "media_filename.h"
 #include "phone_number.h"
 #include "keepalive_timer.h"
 #include <limits.h>
@@ -590,12 +591,6 @@ class Client::Impl : public Cancellation, public ReadWatch {
         unansweredPings = 0;
         socket.watchReads(*this);
         checkKeepalive(false);
-        {
-            Guard g(mutex);
-            online = true;
-        }
-        connectionProgress(100, "Подключено");
-        state(Event::Online, "Подключено");
     }
     void cleanupPending(uint32_t id) {
         std::map<uint32_t, Pending>::iterator i = pending.find(id);
@@ -888,13 +883,8 @@ class Client::Impl : public Cancellation, public ReadWatch {
                 size_t dot = p.name.rfind('.');
                 if (dot != std::string::npos && p.name.size() - dot <= 13) {
                     extension = p.name.substr(dot);
-                    for (size_t x = 1; x < extension.size(); ++x)
-                        if (!((extension[x] >= 'a' && extension[x] <= 'z') ||
-                              (extension[x] >= 'A' && extension[x] <= 'Z') ||
-                              (extension[x] >= '0' && extension[x] <= '9'))) {
-                            extension.clear();
-                            break;
-                        }
+                    if (!validMediaSuffix(extension))
+                        extension.clear();
                 }
             }
             if (!extension.empty()) {
@@ -1395,6 +1385,7 @@ class Client::Impl : public Cancellation, public ReadWatch {
         for (;;) {
             if (cancelled())
                 return;
+            uint32_t interruptedId = 0, interruptedUin = 0;
             try {
                 state(failures ? Event::Reconnecting : Event::Connecting,
                       failures ? "Переподключение" : "Подключение");
@@ -1423,6 +1414,12 @@ class Client::Impl : public Cancellation, public ReadWatch {
                 }
                 if (!ok)
                     throw Error(reason);
+                {
+                    Guard g(mutex);
+                    online = true;
+                }
+                connectionProgress(100, "Подключено");
+                state(Event::Online, "Подключено");
                 failures = 0;
                 for (;;) {
                     if (cancelled())
@@ -1441,8 +1438,15 @@ class Client::Impl : public Cancellation, public ReadWatch {
                         try {
                             execute(c);
                         } catch (const std::exception &e) {
-                            if (socket.failed())
+                            if (socket.failed()) {
+                                // Requests awaiting a reply are reported from pending below.
+                                // A simple message may fail during write, before its local echo.
+                                if (!pending.count(c.requestId) && c.type != Command::Typing) {
+                                    interruptedId = c.requestId;
+                                    interruptedUin = c.uin;
+                                }
                                 throw;
+                            }
                             cleanupPending(c.requestId);
                             error(c.requestId, c.uin, e.what());
                         }
@@ -1501,17 +1505,28 @@ class Client::Impl : public Cancellation, public ReadWatch {
                 }
             } catch (const std::exception &e) {
                 pingTimer.reset(0);
+                std::deque<Command> unsent;
                 {
                     Guard g(mutex);
                     online = false;
+                    commands.swap(unsent);
                 }
-                if (!cancelled())
+                if (!cancelled()) {
                     error(0, 0, e.what());
-                for (std::map<uint32_t, Pending>::iterator i = pending.begin(); i != pending.end();
-                     ++i)
-                    if (!cancelled())
-                        error(i->first, i->second.command.uin,
-                              "Соединение прервано; запрос не повторён");
+                    const char *unconfirmed = "Связь прервана. Результат запроса неизвестен";
+                    if (interruptedId)
+                        error(interruptedId, interruptedUin, unconfirmed);
+                    for (std::map<uint32_t, Pending>::iterator i = pending.begin();
+                         i != pending.end(); ++i)
+                        error(i->first, i->second.command.uin, unconfirmed);
+                    while (!unsent.empty()) {
+                        const Command &c = unsent.front();
+                        // Typing is transient. CancelRequest shares the original request ID.
+                        if (c.type != Command::Typing && c.type != Command::CancelRequest)
+                            error(c.requestId, c.uin, "Связь прервана до отправки запроса");
+                        unsent.pop_front();
+                    }
+                }
                 cleanup();
                 mobile.close();
                 if (cancelled())

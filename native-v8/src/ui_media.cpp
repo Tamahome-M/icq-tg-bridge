@@ -48,10 +48,39 @@ static QString uploadFailure(unsigned kind) {
              : kind == 3 ? "Голосовое не отправлено"
                          : "Файл не отправлен");
 }
-void Window::reviewAttachment(const std::string &path, unsigned kind, uint32_t target, bool owned) {
+void Window::restoreCircle(uint32_t target, bool legacy) {
+    if (!target || outgoingRequest_ || capture_.busy() || !capturePath_.empty())
+        return;
+    const uint32_t key = legacy ? 0 : target;
+    Storage::CircleDrafts::iterator clip;
+    while ((clip = recoveredCircles_.find(key)) != recoveredCircles_.end()) {
+        std::string path = clip->second;
+        bool truncated = false;
+        if (!hasCompleteCameraVideo(path.c_str(), truncated)) {
+            recoveredCircles_.erase(clip);
+            continue;
+        }
+        if (legacy) {
+            path = storage_->adoptLegacyCircle(path, target);
+            if (path.empty()) {
+                info(u("Не удалось восстановить кружок"));
+                return;
+            }
+        }
+        recoveredCircles_.erase(clip);
+        reviewAttachment(path, 2, target, true, true);
+        if (view().kind != View::AttachmentReview)
+            recoveredCircles_.insert(std::make_pair(target, path));
+        return;
+    }
+}
+void Window::reviewAttachment(const std::string &path, unsigned kind, uint32_t target, bool owned,
+                              bool recovered) {
     struct stat st;
-    if (!target || stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        if (owned && !outgoingRequest_)
+    const bool regular = (owned ? lstat(path.c_str(), &st) : stat(path.c_str(), &st)) == 0 &&
+                         S_ISREG(st.st_mode);
+    if (!target || !regular || st.st_size <= 0) {
+        if (owned && regular && !recovered && !outgoingRequest_)
             unlink(path.c_str());
         info(u(!target ? "Не выбран чат" : "Файл недоступен или пуст"));
         return;
@@ -73,9 +102,13 @@ void Window::reviewAttachment(const std::string &path, unsigned kind, uint32_t t
         v.context = "attachment-review";
         v.uin = target;
         v.details = u("Кому: ") + name(target);
-        unsigned seconds = capture_.durationSeconds();
+        if (recovered)
+            v.details += "\n" + u("Запись восстановлена");
+        unsigned seconds = recovered ? captureDuration(path.c_str()) : capture_.durationSeconds();
         if (seconds)
             v.details += "\n" + QString::number(seconds) + u(" с");
+        if (!recovered && capture_.originalOrientation())
+            v.details += "\n" + u("Сохранён оригинал. Проверьте поворот.");
         // A repeated Stop key must never land on Send.
         v.rows.push_back(Row(u("Посмотреть"), "circle-preview", target));
         v.rows.push_back(Row(u("Отправить"), "circle-send", target));
@@ -83,7 +116,7 @@ void Window::reviewAttachment(const std::string &path, unsigned kind, uint32_t t
         notice_ = QString::null;
         push(v);
         if (view().kind != View::AttachmentReview)
-            discardAttachment();
+            discardAttachment(recovered);
         return;
     }
     upload(path, kind, target);
@@ -109,7 +142,7 @@ void Window::attachmentMenu(uint32_t target) {
     pickKind_ = 5;
     files("", "upload");
 }
-void Window::discardAttachment() {
+void Window::discardAttachment(bool keepCircle) {
     if (outgoingRequest_)
         return;
     if (!capturePath_.empty()) {
@@ -118,7 +151,9 @@ void Window::discardAttachment() {
             playPath_ = receivedPath_;
             downloadName_ = receivedName_;
         }
-        if (captureOwned_)
+        struct stat st;
+        if (captureOwned_ && !(keepCircle && captureKind_ == 2) &&
+            !lstat(capturePath_.c_str(), &st) && S_ISREG(st.st_mode))
             unlink(capturePath_.c_str());
     }
     capturePath_.clear();
@@ -217,8 +252,7 @@ void Window::retireTransfers() {
         showAttachmentReview();
     syncVideoVisibility();
 }
-void Window::requestMedia(unsigned kind, unsigned photoIndex) {
-    const MessageRecord *m = selectedMessage();
+void Window::requestMedia(unsigned kind, const MessageRecord *m, unsigned photoIndex) {
     if (!m || photoIndex >= m->token.size() / 16) {
         info(u("У сообщения нет вложения"));
         return;

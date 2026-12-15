@@ -1,12 +1,20 @@
 #ifndef TMM_NATIVE_CAPTURE_MEDIA_H
 #define TMM_NATIVE_CAPTURE_MEDIA_H
+#include <cstdio>
 namespace tmm {
 // Bounded metadata reader; no decoder or audio device is opened. Returns zero
 // for malformed, unsupported or excessively large files.
 unsigned captureDuration(const char *path);
-// Only for the camera's private staged 3GP. With rotate=false this just
-// reads encoded dimensions (falling back to the track's presentation size).
-// No encoded frames or audio are rewritten.
-bool orientCapturedVideo(const char *path, bool rotate, unsigned &width, unsigned &height);
+// For orphaned camera files only: require a whole box sequence and a video track.
+bool hasCompleteCameraVideo(const char *path, bool &truncated);
+struct CameraVideoInfo {
+    unsigned width, height;
+    bool orientationKnown;
+    CameraVideoInfo() : width(0), height(0), orientationKnown(false) {}
+};
+// Copy a native camera result to the reserved staging file. Unsupported
+// matrices are preserved verbatim. The firmware's source is read-only.
+bool saveCameraVideo(FILE *source, unsigned size, const char *destination, bool rotate,
+                     CameraVideoInfo &info);
 } // namespace tmm
 #endif

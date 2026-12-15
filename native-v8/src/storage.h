@@ -28,6 +28,10 @@ class Storage {
     // Remove only this application's known files in all account namespaces.
     // Unknown files and symlinks are retained, including under custom data roots.
     bool resetAll(std::string &error);
+    typedef std::multimap<uint32_t, std::string> CircleDrafts;
+    std::string newCirclePath(uint32_t recipient) const;
+    std::string adoptLegacyCircle(const std::string &path, uint32_t recipient) const;
+    void recoverCircles(CircleDrafts &clips, bool (*complete)(const char *, bool &)) const;
     std::string loadDraft(uint32_t uin) const;
     bool saveDraft(uint32_t uin, const std::string &text, std::string &error);
     std::vector<std::string> templates() const;

@@ -1,7 +1,7 @@
 // SAedition ARM/QWS only. Use the firmware's actual camera model, rotation,
 // encoder and 3GP muxer. Replace the hardware controller and sensor frames.
 #include "zapplication_v8.h"
-#include "capture_media.h"
+#include "camera_video_fixture.h"
 #include <qdialog.h>
 #include <qpixmap.h>
 #include <new>
@@ -235,7 +235,7 @@ int main(int argc, char **argv) {
         // Simulate the idle notification normally sent by the hardware thread.
         memcpy(model + 0x234, &idle, sizeof(idle));
         unsigned w, h;
-        assert(tmm::orientCapturedVideo(path, i == 2, w, h));
+        assert(copyCameraFixture(path, i == 2, w, h));
         assert(w == unsigned(ctl.height) && h == unsigned(ctl.width));
         fprintf(stderr, "CAMERA SIZE saved=%d sensor=%dx%d 3GP %ux%u rot=%d\n",
                 original, ctl.width, ctl.height, w, h, i == 2 ? 180 : 0);
