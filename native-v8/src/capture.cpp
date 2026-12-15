@@ -200,7 +200,8 @@ class VoiceCapture {
 CaptureController::CaptureController(QObject *p)
     : QObject(p), window_(0), dialog_(0), videoUi_(0), coverFailed_(false), busy_(false),
       cancelled_(false), cameraLibrary_(0),
-      cameraEngineLibrary_(0), voice_(0), size_("480x640"), encoding_("jpeg"), voiceBitrate_(6700),
+      cameraEngineLibrary_(0), globalModel_(0), recorderVtable_(0), setVideoLength_(0),
+      voice_(0), size_("480x640"), encoding_("jpeg"), voiceBitrate_(6700),
       duration_(0), videoSeconds_(0) {
     connect(&timer_, SIGNAL(timeout()), this, SLOT(poll()));
 }
@@ -366,9 +367,7 @@ void CaptureController::poll() {
             return;
         // SAedition camera manager is a second base at +208. Its model owns the
         // stock CAM_3GPRecorder at +416 (same path used by the native Record key).
-        void *model =
-            fn<void *(*)(void *)>(dlsym(cameraLibrary_, "_ZN14CAM_UI_Manager11globalModelEv"))(
-                reinterpret_cast<char *>(dialog_) + 208);
+        void *model = globalModel_(reinterpret_cast<char *>(dialog_) + 208);
         if (!model)
             return;
         void *recorder = 0;
@@ -377,15 +376,12 @@ void CaptureController::poll() {
             return;
         void **table = 0;
         std::memcpy(&table, recorder, 4);
-        void *expected = dlsym(cameraEngineLibrary_, "_ZTV15CAM_3GPRecorder");
-        if (table != static_cast<void **>(expected) + 2)
+        if (table != recorderVtable_ + 2)
             return;
         int current = 0;
         std::memcpy(&current, static_cast<char *>(recorder) + 24, 4);
         if (current != videoSeconds_)
-            fn<int (*)(void *, int)>(
-                dlsym(cameraEngineLibrary_, "_ZN15CAM_3GPRecorder18setVideoLengthSecsEi"))(
-                recorder, videoSeconds_);
+            setVideoLength_(recorder, videoSeconds_);
     }
 }
 void CaptureController::camera(const QString &path, bool video, int seconds, bool useCover,
@@ -416,9 +412,13 @@ void CaptureController::camera(const QString &path, bool video, int seconds, boo
         valid = reinterpret_cast<unsigned long>(create) - reinterpret_cast<unsigned long>(cancel) ==
                 0x42e52c18UL - 0x42e51d0cUL;
     }
-    if (video)
-        valid = valid && dlsym(cameraEngineLibrary_, "_ZTV15CAM_3GPRecorder") &&
-                dlsym(cameraEngineLibrary_, "_ZN15CAM_3GPRecorder18setVideoLengthSecsEi");
+    if (valid && video) {
+        globalModel_ = fn<void *(*)(void *)>(dlsym(cameraLibrary_, "_ZN14CAM_UI_Manager11globalModelEv"));
+        recorderVtable_ = static_cast<void **>(dlsym(cameraEngineLibrary_, "_ZTV15CAM_3GPRecorder"));
+        setVideoLength_ = fn<int (*)(void *, int)>(
+            dlsym(cameraEngineLibrary_, "_ZN15CAM_3GPRecorder18setVideoLengthSecsEi"));
+        valid = globalModel_ && recorderVtable_ && setVideoLength_;
+    }
     if (!valid) {
         emit error(QString::fromUtf8("Недоступна камера этой прошивки V8"));
         return;

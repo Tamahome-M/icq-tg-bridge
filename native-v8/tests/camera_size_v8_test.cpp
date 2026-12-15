@@ -221,7 +221,7 @@ int main(int argc, char **argv) {
         const int other = compact ? 1 : 0;
         memcpy(model + 0xc8, &other, sizeof(other));
         ctl.width = ctl.height = ctl.rotation = 0;
-        ui.shoot(&finder);
+        assert(ui.shoot(&finder, false));
         assert(ctl.starts == i + 1 && ctl.rotation == 90);
         assert(ctl.width == (compact ? 240 : 288) && ctl.height == (compact ? 320 : 352));
         void *recorder = field<void *>(model, 0x1a0);

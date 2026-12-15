@@ -2,6 +2,7 @@
 #define TMM_NATIVE_CAMERA_UI_V8_H
 #include <qobject.h>
 #include <qguardedptr.h>
+#include <qdatetime.h>
 class QDialog;
 class QWidget;
 namespace tmm {
@@ -33,7 +34,8 @@ class CameraUiV8 : public QObject {
     QWidget *viewfinder(QObject *) const;
     void *cameraModel() const;
     char *videoMode() const;
-    void shoot(QWidget *target);
+    bool shoot(QWidget *target, bool stop);
+    bool stopCoverRecording(QWidget *target);
     bool recording() const;
     static bool invoke(QObject *, const char *);
     void queueInsert(QWidget *);
@@ -51,6 +53,8 @@ class CameraUiV8 : public QObject {
     int originalMode_, requestedMode_;
     CameraCover *cover_;
     bool redirectedFlip_, startedClosed_;
+    bool savingVideo_;
+    QTime videoStopTime_;
 };
 } // namespace tmm
 #endif
