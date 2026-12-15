@@ -17,6 +17,14 @@
 
 static int peer = -1, opens = 0;
 static bool interceptCreate = false, expectHeld = false;
+class ForegroundObserver : public QObject {
+    Q_OBJECT
+  public:
+    ForegroundObserver() : resumed(false) {}
+    bool resumed;
+  public slots:
+    void resume() { resumed = true; }
+};
 static void checkPeer(bool held) {
     char c;
     ssize_t count = recv(peer, &c, 1, MSG_DONTWAIT);
@@ -60,6 +68,8 @@ int main(int argc, char **argv) {
     } else {
         for (int scenario = 0; scenario < 5; ++scenario) {
             tmm::CaptureController *client = new tmm::CaptureController;
+            ForegroundObserver foreground;
+            assert(QObject::connect(client, SIGNAL(videoDialogClosed()), &foreground, SLOT(resume())));
             client->recordVideo(video, 30, true, true);
             assert(client->busy() && client->waitingForLease_ && !client->dialog_ && !opens);
             peer = accept(listener, 0, 0);
@@ -88,6 +98,7 @@ int main(int argc, char **argv) {
                 assert(!client->busy() && !client->waitingForLease_);
             }
             delete client;
+            assert(foreground.resumed == (scenario < 3));
             checkPeer(false);
             assert(access(video, F_OK) < 0 && errno == ENOENT);
             close(peer);
@@ -98,3 +109,4 @@ int main(int argc, char **argv) {
     puts(getuid() ? "CAMERA LEASE PASS: untrusted peer" :
          "CAMERA LEASE PASS: absent, ack, rejection, timeout, cancel, destroy and lid transitions");
 }
+#include "camera_lid_test.moc"
