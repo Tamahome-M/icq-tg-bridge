@@ -387,11 +387,14 @@ class Transcoder:
     def note_args(self, src: str, dst: str, vcodec: str) -> list[str]:
         """Кружок для Telegram и MAX: квадрат, MP4, H.264 (libx264) и AAC.
         Кадр режется до квадрата по меньшей стороне и ужимается до 384."""
-        vf = "crop='min(iw,ih)':'min(iw,ih)',scale=384:384,fps=24"
+        # Keep the camera's presentation timestamps, including variable spacing.
+        # These spellings work with older FFmpeg and the bridge's 8.1 builds.
+        vf = "crop='min(iw,ih)':'min(iw,ih)',scale=384:384"
         video = ([vcodec, "-preset", "veryfast", "-profile:v", "baseline",
                   "-pix_fmt", "yuv420p"] if vcodec == "libx264" else [vcodec])
         return ([self.ffmpeg, "-y", "-loglevel", "error", "-i", src,
-                 "-t", str(self.video_seconds), "-vf", vf, "-c:v"] + video
+                 "-t", str(self.video_seconds), "-vf", vf,
+                 "-vsync", "0", "-enc_time_base:v", "-1", "-c:v"] + video
                 + ["-b:v", "400k", "-c:a", "aac", "-ar", "44100", "-ac", "1", "-b:a", "64k",
                    "-movflags", "+faststart", "-f", "mp4", dst])
 

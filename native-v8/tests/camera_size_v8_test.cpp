@@ -235,7 +235,10 @@ int main(int argc, char **argv) {
         // Simulate the idle notification normally sent by the hardware thread.
         memcpy(model + 0x234, &idle, sizeof(idle));
         unsigned w, h;
-        assert(copyCameraFixture(path, i == 2, w, h));
+        tmm::CameraVideoInfo details;
+        assert(copyCameraFixture(path, i == 2, w, h, &details));
+        assert(details.frames > 0 && details.frames <= 25 &&
+               details.fpsTenths >= 140 && details.fpsTenths <= 160);
         assert(w == unsigned(ctl.height) && h == unsigned(ctl.width));
         fprintf(stderr, "CAMERA SIZE saved=%d sensor=%dx%d 3GP %ux%u rot=%d\n",
                 original, ctl.width, ctl.height, w, h, i == 2 ? 180 : 0);

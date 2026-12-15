@@ -16,11 +16,6 @@ uint64_t u64(const unsigned char *p) {
 bool read(FILE *f, unsigned long at, void *out, unsigned count) {
     return !std::fseek(f, at, SEEK_SET) && std::fread(out, 1, count, f) == count;
 }
-unsigned seconds(uint64_t duration, uint32_t timescale) {
-    if (!timescale || duration > uint64_t(timescale) * 3600)
-        return 0;
-    return static_cast<unsigned>((duration + timescale - 1) / timescale);
-}
 struct Box {
     unsigned long data, end;
     unsigned char type[4];
@@ -74,18 +69,29 @@ bool getMovie(FILE *f, unsigned &budget, Box &movie, unsigned long size = 0) {
     Box file = {0, size, {0}};
     return findBox(f, file, budget, "moov", movie);
 }
+bool mediaClock(FILE *f, const Box &box, uint32_t &scale, uint64_t &duration) {
+    unsigned char header[32];
+    if (!box.get(f, 0, header, 20))
+        return false;
+    if (header[0] == 0) {
+        scale = u32(header + 12);
+        duration = u32(header + 16);
+    } else if (header[0] == 1 && box.get(f, 0, header, 32)) {
+        scale = u32(header + 20);
+        duration = u64(header + 24);
+    } else
+        return false;
+    return scale && duration && duration <= uint64_t(scale) * 3600;
+}
 unsigned movieDuration(FILE *f) {
     unsigned budget = 10000;
     Box movie, mvhd;
-    unsigned char header[32];
+    uint32_t scale;
+    uint64_t duration;
     if (!getMovie(f, budget, movie) || !findBox(f, movie, budget, "mvhd", mvhd) ||
-        !mvhd.get(f, 0, header, 20))
+        !mediaClock(f, mvhd, scale, duration))
         return 0;
-    if (header[0] == 0)
-        return seconds(u32(header + 16), u32(header + 12));
-    if (header[0] == 1 && mvhd.get(f, 0, header, 32))
-        return seconds(u64(header + 24), u32(header + 20));
-    return 0;
+    return static_cast<unsigned>((duration + scale - 1) / scale);
 }
 void put32(unsigned char *p, uint32_t value) {
     for (int i = 3; i >= 0; --i) {
@@ -108,14 +114,37 @@ bool videoHeader(FILE *f, unsigned size, Box &tkhd, Box &media) {
     }
     return false;
 }
-void encodedSize(FILE *f, const Box &media, unsigned &width, unsigned &height) {
+// Read just the sample count and track clock after Stop. No per-frame logging.
+void frameRate(FILE *f, const Box &media, const Box &table, unsigned sourceSize, CameraVideoInfo &info) {
+    unsigned budget = 128;
+    Box sizes, mdhd;
+    unsigned char header[12];
+    uint32_t scale;
+    uint64_t duration;
+    if (!findBox(f, media, budget, "mdhd", mdhd) || !mediaClock(f, mdhd, scale, duration) ||
+        !findBox(f, table, budget, "stsz", sizes) || !sizes.get(f, 0, header, sizeof(header)) ||
+        u32(header))
+        return;
+    unsigned count = u32(header + 8), fixed = u32(header + 4);
+    if (!count || count > sourceSize ||
+        (fixed ? uint64_t(count) * fixed > sourceSize : count > (sizes.end - sizes.data - 12) / 4))
+        return;
+    uint64_t rate = (uint64_t(count) * 10 * scale + duration / 2) / duration;
+    if (rate && rate <= 10000) {
+        info.frames = count;
+        info.fpsTenths = static_cast<unsigned>(rate);
+    }
+}
+void encodedVideo(FILE *f, const Box &media, unsigned sourceSize, CameraVideoInfo &video) {
     // SAedition sets tkhd's presentation box to 320x240 even for CIF.
     // The visual sample description contains the actual encoder dimensions.
     unsigned budget = 128;
     Box info, table, descriptions, entry;
     unsigned char header[8], size[4];
-    if (!findBox(f, media, budget, "minf", info) || !findBox(f, info, budget, "stbl", table) ||
-        !findBox(f, table, budget, "stsd", descriptions) ||
+    if (!findBox(f, media, budget, "minf", info) || !findBox(f, info, budget, "stbl", table))
+        return;
+    frameRate(f, media, table, sourceSize, video);
+    if (!findBox(f, table, budget, "stsd", descriptions) ||
         !descriptions.get(f, 0, header, 8) || header[0] || u32(header + 4) != 1)
         return;
     unsigned long at = descriptions.data + 8;
@@ -125,8 +154,8 @@ void encodedSize(FILE *f, const Box &media, unsigned &width, unsigned &height) {
         return;
     unsigned w = u32(size) >> 16, h = u32(size) & 0xffff;
     if (w && h) {
-        width = w;
-        height = h;
+        video.width = w;
+        video.height = h;
     }
 }
 bool orientation(FILE *f, unsigned size, bool rotate, CameraVideoInfo &info,
@@ -144,7 +173,7 @@ bool orientation(FILE *f, unsigned size, bool rotate, CameraVideoInfo &info,
         return false;
     info.width = w >> 16;
     info.height = h >> 16;
-    encodedSize(f, media, info.width, info.height);
+    encodedVideo(f, media, size, info);
     if (!rotate)
         return true;
     // Matrix translations must stay in presentation coordinates (w, h).

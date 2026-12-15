@@ -503,6 +503,11 @@ void CaptureController::camera(const QString &path, bool video, int seconds, boo
         originalOrientation_ = rotate && !info.orientationKnown;
         QString stamp;
         stamp.sprintf("3GP %ux%u  rot=%s", w, h, rotate ? (info.orientationKnown ? "180" : "original") : "0");
+        if (info.frames) {
+            QString rate;
+            rate.sprintf("  frames=%u  fps=%u.%u", info.frames, info.fpsTenths / 10, info.fpsTenths % 10);
+            stamp += rate;
+        }
         if (w != (compact ? 320u : 352u) || h != (compact ? 240u : 288u))
             stamp += compact ? "  req=320x240" : "  req=352x288";
         if (coverStatus_.isEmpty())

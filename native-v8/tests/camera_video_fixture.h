@@ -8,7 +8,8 @@
 
 // Feed the actual streaming writer, then use its output for the next test.
 // A failed orientation still produces a complete, byte-identical recording.
-static bool copyCameraFixture(const char *path, bool rotate, unsigned &w, unsigned &h) {
+static bool copyCameraFixture(const char *path, bool rotate, unsigned &w, unsigned &h,
+                              tmm::CameraVideoInfo *details = 0) {
     FILE *in = std::fopen(path, "rb");
     assert(in);
     struct stat st;
@@ -17,6 +18,8 @@ static bool copyCameraFixture(const char *path, bool rotate, unsigned &w, unsign
     tmm::CameraVideoInfo info;
     bool ok = tmm::saveCameraVideo(in, st.st_size, out.c_str(), rotate, info);
     assert(!std::fclose(in));
+    if (details)
+        *details = info;
     w = info.width;
     h = info.height;
     if (ok)

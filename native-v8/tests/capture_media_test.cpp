@@ -15,14 +15,15 @@ static void box(FILE *f, const char *name, unsigned size) {
 }
 static void track(FILE *f, const char *type, unsigned version, bool quarter, bool cif = false) {
     unsigned offset = version ? 52 : 40;
-    const unsigned mediaSize = 28 + (cif ? 68 : 0);
+    const unsigned clockSize = version ? 40 : 28;
+    const unsigned mediaSize = 28 + (cif ? 88 + clockSize : 0);
     box(f, "trak", 8 + 8 + offset + 44 + mediaSize);
     box(f, "tkhd", 8 + offset + 44);
     std::fputc(version, f);
     for (unsigned i = 1; i < offset; ++i)
         std::fputc(0, f);
     const unsigned identity[] = {65536, 0, 0, 0, 65536, 0, 0, 0, 0x40000000};
-    const unsigned rotated[] = {0, 65536, 0, 0xffff0000, 0, 0, 288 << 16, 0, 0x40000000};
+    const unsigned rotated[] = {0, 65536, 0, 0xffff0000, 0, 0, (cif ? 240u : 288u) << 16, 0, 0x40000000};
     for (int i = 0; i < 9; ++i)
         put32(f, quarter ? rotated[i] : identity[i]);
     put32(f, (cif ? 320 : 352) << 16);
@@ -33,8 +34,20 @@ static void track(FILE *f, const char *type, unsigned version, bool quarter, boo
     put32(f, 0);
     assert(std::fwrite(type, 1, 4, f) == 4);
     if (cif) {
-        box(f, "minf", 68);
-        box(f, "stbl", 60);
+        box(f, "mdhd", clockSize);
+        put32(f, version << 24);
+        for (unsigned i = 0; i < (version ? 4u : 2u); ++i)
+            put32(f, 0);
+        put32(f, 30000);
+        if (version)
+            put32(f, 0);
+        put32(f, 4004);
+        box(f, "minf", 88);
+        box(f, "stbl", 80);
+        box(f, "stsz", 20);
+        put32(f, 0);
+        put32(f, 1);
+        put32(f, 4);
         box(f, "stsd", 52);
         put32(f, 0);
         put32(f, 1);
@@ -70,7 +83,9 @@ static void orientation(const char *path, unsigned version, bool cif = false) {
     bool truncated;
     assert(contents(path, before) == size && tmm::hasCompleteCameraVideo(path, truncated) && !truncated);
     unsigned width = 0, height = 0;
-    assert(copyCameraFixture(path, false, width, height));
+    tmm::CameraVideoInfo details;
+    assert(copyCameraFixture(path, false, width, height, &details));
+    assert(details.frames == (cif ? 4u : 0u) && details.fpsTenths == (cif ? 300u : 0u));
     assert(width == 352 && height == 288);
     assert(contents(path, after) == size && !std::memcmp(before, after, size));
     assert(copyCameraFixture(path, true, width, height));
@@ -85,7 +100,7 @@ static void orientation(const char *path, unsigned version, bool cif = false) {
             assert(m[24] == 1 && m[25] == 96 && m[28] == 1 && m[29] == 32);
     } else {
         assert(m[4] == 255 && m[5] == 255 && m[12] == 0 && m[13] == 1);
-        assert(m[24] == 0 && m[25] == 0 && m[28] == 1 && m[29] == 96);
+        assert(m[24] == 0 && m[25] == 0 && m[28] == 1 && m[29] == (cif ? 64 : 96));
     }
     assert(copyCameraFixture(path, true, width, height));
     assert(contents(path, after) == size && !std::memcmp(before, after, size));
@@ -165,6 +180,7 @@ int main(int argc, char **argv) {
     splitMatrix(path);
     orientation(path, 0);
     orientation(path, 1);
+    orientation(path, 1, true);
     orientation(path, 0, true); // V8 CIF stream presented at 320x240
     movie(path, 0, 1000, 12345, false);
     unsigned w, h;

@@ -492,13 +492,10 @@ bool CameraCover::copyPixmap(FrameRead &read) {
             continue;
         const unsigned char *row = rows + crop_.outputRow[y] * stride;
         unsigned char *out = frame_.scanLine(Top + y) + Left * bytes;
-        for (int x = 0; x < Side; ++x) {
-            const unsigned char *pixel = row + bytes * crop_.x[x];
-            *out++ = pixel[0];
-            *out++ = pixel[1];
-            if (bytes == 3)
-                *out++ = pixel[2];
-        }
+        if (bytes == 3)
+            crop_.copyRgbRow<3, false>(row, out);
+        else
+            crop_.copyRgbRow<2, false>(row, out);
     }
     return true;
 }
@@ -546,18 +543,16 @@ bool CameraCover::copyImage(void *image, FrameRead *read) {
                 continue;
             const unsigned char *row = rows + crop_.outputRow[y] * rowBytes;
             unsigned char *out = frame_.scanLine(Top + y) + Left * (rgb18 ? 3 : 2);
+            if (rgb18) {
+                crop_.copyRgbRow<3, true>(row, out);
+                continue;
+            }
             for (int x = 0; x < Side; ++x) {
                 const unsigned char *pixel = row + crop_.x[x] * 3;
-                if (rgb18) {
-                    *out++ = pixel[0];
-                    *out++ = pixel[1];
-                    *out++ = pixel[2] | 0xfc;
-                } else {
-                    unsigned rgb = pixel[0] | (pixel[1] << 8) | (pixel[2] << 16);
-                    unsigned rgb565 = ((rgb >> 2) & 0xf800) | ((rgb >> 1) & 0x7ff);
-                    *out++ = rgb565;
-                    *out++ = rgb565 >> 8;
-                }
+                unsigned rgb = pixel[0] | (pixel[1] << 8) | (pixel[2] << 16);
+                unsigned rgb565 = ((rgb >> 2) & 0xf800) | ((rgb >> 1) & 0x7ff);
+                *out++ = rgb565;
+                *out++ = rgb565 >> 8;
             }
         }
         return true;

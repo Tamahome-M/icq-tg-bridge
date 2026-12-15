@@ -321,7 +321,39 @@ void croppedYuvTest() {
         }
     }
 }
+// Compare packed 16/24-bit rows with the scalar mapping. Include the exact
+// 216-pixel folded crop, both directions and the overlay's forced alpha bits.
+void rgbRowsTest() {
+    const int widths[] = {1, 144, 200, 216, 224, 240, 640};
+    unsigned char src[640 * 3], out[tmm::CameraCrop::Side * 3 + 2];
+    for (unsigned i = 0; i < sizeof(src); ++i)
+        src[i] = static_cast<unsigned char>(i * 17 + i / 7);
+    for (unsigned w = 0; w < sizeof(widths) / sizeof(widths[0]); ++w)
+        for (int folded = 0; folded < 2; ++folded) {
+            tmm::CameraCrop crop;
+            crop.set(widths[w], widths[w], folded != 0);
+            for (int mode = 0; mode < 3; ++mode) {
+                const int bytes = mode == 0 ? 2 : 3;
+                memset(out, 0xeb, sizeof(out));
+                if (mode == 0)
+                    crop.copyRgbRow<2, false>(src, out + 1);
+                else if (mode == 1)
+                    crop.copyRgbRow<3, false>(src, out + 1);
+                else
+                    crop.copyRgbRow<3, true>(src, out + 1);
+                for (int x = 0; x < crop.Side; ++x)
+                    for (int b = 0; b < bytes; ++b) {
+                        unsigned char expected = src[crop.x[x] * bytes + b];
+                        if (mode == 2 && b == 2)
+                            expected |= 0xfc;
+                        assert(out[1 + x * bytes + b] == expected);
+                    }
+                assert(out[0] == 0xeb && out[1 + crop.Side * bytes] == 0xeb);
+            }
+        }
+}
 void pixmapRangeTest(void *lib, void *vf) {
+    rgbRowsTest();
     croppedYuvTest();
     tmm::CameraCover cover(30);
     assert(cover.load(lib));

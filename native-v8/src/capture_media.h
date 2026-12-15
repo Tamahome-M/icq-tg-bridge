@@ -8,9 +8,9 @@ unsigned captureDuration(const char *path);
 // For orphaned camera files only: require a whole box sequence and a video track.
 bool hasCompleteCameraVideo(const char *path, bool &truncated);
 struct CameraVideoInfo {
-    unsigned width, height;
+    unsigned width, height, frames, fpsTenths;
     bool orientationKnown;
-    CameraVideoInfo() : width(0), height(0), orientationKnown(false) {}
+    CameraVideoInfo() : width(0), height(0), frames(0), fpsTenths(0), orientationKnown(false) {}
 };
 // Copy a native camera result to the reserved staging file. Unsupported
 // matrices are preserved verbatim. The firmware's source is read-only.

@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bridge.bridge import Bridge
 from bridge.config import Config
 from bridge.profiles import BUILTIN
+from bridge.render import Transcoder
 
 
 def container_boxes(data: bytes) -> list[bytes]:
@@ -55,10 +56,51 @@ def packets(probe: Path, path: Path) -> list[dict]:
     return json.loads(result.stdout)["packets"]
 
 
+async def check_note_timing(encoder: Path, probe: Path, directory: Path) -> None:
+    def timeline(path: Path) -> tuple[list[str], float, float]:
+        result = subprocess.run(
+            [str(probe), "-v", "error", "-show_packets", "-show_streams", "-show_entries",
+             "stream=index,codec_type,start_time,duration:packet=stream_index,pts_time",
+             "-of", "json", str(path)], capture_output=True, check=True, timeout=15)
+        info = json.loads(result.stdout)
+        tracks = {s["codec_type"]: s for s in info["streams"]}
+        video = [p["pts_time"] for p in info["packets"]
+                 if p["stream_index"] == tracks["video"]["index"]]
+        audio_start = float(tracks["audio"]["start_time"])
+        return video, audio_start, audio_start + float(tracks["audio"]["duration"])
+
+    # A delayed microphone and an irregular 30 fps source catch A/V shifts,
+    # lost frames above 24 fps and accidental conversion to a constant rate.
+    source = directory / "camera.3gp"
+    output = directory / "note.mp4"
+    coder = Transcoder(str(encoder), workdir=str(directory))
+    if "libx264" not in await coder.encoders():
+        print("SKIP: outgoing video note timing requires libx264")
+        return
+    for rate, selector in [(15, "null"), (30, "select='not(eq(mod(n,5),3))'")]:
+        subprocess.run([str(encoder), "-y", "-v", "error", "-f", "lavfi", "-i",
+                        f"testsrc2=size=176x144:rate={rate}:duration=2", "-itsoffset", "0.25",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1.5",
+                        "-vf", selector, "-vsync", "0", "-c:v", "h263", "-c:a", "aac",
+                        str(source)], check=True, timeout=20)
+        converted = await coder.to_note(source.read_bytes())
+        assert converted, "video note transcoding failed"
+        output.write_bytes(converted)
+        before, start, end = timeline(source)
+        after, out_start, out_end = timeline(output)
+        assert len(before) == (30 if rate == 15 else 48)
+        assert after == before, (rate, before, after)
+        assert start > 0.15
+        # AAC priming and padding can change the track bounds by one packet.
+        assert abs(start - out_start) <= 0.025 and abs(end - out_end) <= 0.025, (
+            start, out_start, end, out_end)
+
+
 async def run(encoder: Path) -> None:
     probe = encoder.with_name("ffprobe")
     with tempfile.TemporaryDirectory(prefix="tmm-real-video-") as temp:
         directory = Path(temp)
+        await check_note_timing(encoder, probe, directory)
         cfg = Config(tg_api_id=1, tg_api_hash="x", db=":memory:", render_enabled=False,
                      photos_dir=str(directory / "photos"), render_dir=str(directory / "render"),
                      render_ffmpeg=str(encoder), photos_public_url="http://host:8080")
