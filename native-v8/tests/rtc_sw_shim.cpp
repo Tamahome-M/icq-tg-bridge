@@ -49,7 +49,8 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         return read(fd, &ticks, sizeof ticks) == sizeof ticks && ticks ? 0 : -1;
     }
     itimerspec time = {};
-    if (request == _IOW('q', 1, unsigned *)) {
+    const bool fuzzy = request == _IOW('q', 2, unsigned *);
+    if (request == _IOW('q', 1, unsigned *) || fuzzy) {
         if (getenv("TMM_TEST_RTC_DENIED")) {
             errno = EACCES;
             return -1;
@@ -60,6 +61,13 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         time.it_value.tv_sec = p[0] * 3600 + p[1] * 60 + p[2];
         time.it_value.tv_nsec = p[3] * 10000000;
         time.it_interval = time.it_value;
+        if (fuzzy) {
+            if (time.it_interval.tv_sec != 120)
+                abort();
+            // A phase notification one second after subscribing, then
+            // a full period between subsequent hardware notifications.
+            time.it_value.tv_sec = 1;
+        }
     } else if (request != _IOW('q', 3, unsigned *))
         abort();
     return timerfd_settime(fd, 0, &time, 0);

@@ -296,8 +296,10 @@ class Client::Impl : public Cancellation, public ReadWatch {
         }
         if (changed)
             pingTimer.reset(cfg.pingSeconds);
-        if (received)
+        if (received) {
             unansweredPings = 0;
+            pingTimer.received();
+        }
         if (!pingTimer.due())
             return;
         if (cfg.missedPings && unansweredPings >= cfg.missedPings && !socket.buffered()) {

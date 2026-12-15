@@ -204,7 +204,7 @@ int main(int argc, char **argv) {
         client.prefetchDns();
     else
         client.start();
-    time_t end = time(0) + 90;
+    time_t end = time(0) + (getenv("TMM_TEST_REALTIME_RTC") ? 300 : 90);
     bool drainEvents = true;
     while (time(0) < end) {
         pollfd p[2];

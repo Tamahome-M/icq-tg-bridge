@@ -9,11 +9,16 @@ namespace tmm {
 class KeepaliveTimer {
     int fd_;
     unsigned seconds_, count_;
-    bool armed_, pending_;
+    enum Mode { Strict, Aligning, Aligned } mode_;
+    bool armed_, pending_, answered_;
     uint64_t lastUptime_, lastWall_;
 
     void closeDevice();
     void deviceError(const char *operation);
+    void setTimer(bool align);
+    void finishTick();
+    uint64_t ageMs() const;
+    uint64_t deadlineMs() const;
 
   public:
     KeepaliveTimer();
@@ -25,6 +30,7 @@ class KeepaliveTimer {
     short pollNow() const;
     int timeoutMs() const;
     void observed(short events);
+    void received();
     bool due();
     void sent();
 
