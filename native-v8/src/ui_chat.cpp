@@ -1,4 +1,5 @@
 #include "window.h"
+#include "capture_media.h"
 #include "phone_number.h"
 #include "storage.h"
 #include "chat_history.h"
@@ -55,7 +56,8 @@ bool Window::selectScope() {
         managedMediaPath_.clear();
     }
     outgoingRequest_ = 0;
-    discardAttachment();
+    discardAttachment(true);
+    recoveredCircles_.clear();
     loadedMediaReady_ = false;
     receivedDeferred_ = false;
     openChatOrder_.clear();
@@ -73,6 +75,7 @@ bool Window::selectScope() {
     quoteText_.clear();
     quoteUin_ = 0;
     contacts_.clear();
+    rosterContacts_.clear();
     collapsed_.clear();
     chats_.clear();
     typingPeers_.clear();
@@ -94,6 +97,7 @@ bool Window::selectScope() {
         return false;
     }
     mediaCache_.setDirectory(storage_->accountDir() + "/cache");
+    storage_->recoverCircles(recoveredCircles_, hasCompleteCameraVideo);
     storage_->loadRoster(contacts_);
     for (size_t i = 0; i < contacts_.size(); ++i)
         contacts_[i].status = 0xffffffffU;
@@ -244,56 +248,67 @@ void Window::consume(const Event &e) {
     }
     if (e.type == Event::Roster) {
         bool stoppedTyping = false;
-        if (e.flag) {
-            for (size_t i = 0; i < contacts_.size(); ++i) {
-                contacts_[i].inRoster = false;
-                contacts_[i].deleted = true;
-                contacts_[i].privacy = 0;
-                contacts_[i].status = 0xffffffffU;
+        typedef std::map<uint32_t, size_t> Positions;
+        Positions groups;
+        rosterContacts_.clear();
+        for (size_t i = 0; i < contacts_.size(); ++i) {
+            ContactRecord &c = contacts_[i];
+            if (c.type == 1)
+                groups.insert(std::make_pair(c.groupId, i));
+            else if (c.type == 0)
+                rosterContacts_.insert(std::make_pair(c.uin, i));
+            if (e.flag) {
+                c.inRoster = false;
+                c.deleted = true;
+                c.privacy = 0;
+                c.status = 0xffffffffU;
             }
         }
         for (size_t i = 0; i < e.contacts.size(); ++i) {
             const ContactRecord &r = e.contacts[i];
             if (r.type == 2 || r.type == 3 || r.type == 14) {
-                ContactRecord *c = contact(r.uin);
-                if (c) {
+                Positions::const_iterator peer = rosterContacts_.find(r.uin);
+                if (peer != rosterContacts_.end()) {
                     unsigned mask = r.type == 2 ? 1 : r.type == 3 ? 2 : 4;
                     if (r.deleted)
-                        c->privacy &= ~mask;
+                        contacts_[peer->second].privacy &= ~mask;
                     else
-                        c->privacy |= mask;
+                        contacts_[peer->second].privacy |= mask;
                 }
                 continue;
             }
-            size_t at = 0;
-            while (at < contacts_.size() &&
-                   !(r.type == 1 ? contacts_[at].type == 1 && contacts_[at].groupId == r.groupId
-                                 : contacts_[at].type == 0 && contacts_[at].uin == r.uin))
-                ++at;
-            if (at == contacts_.size()) {
-                if (!r.deleted)
+            Positions &positions = r.type == 1 ? groups : rosterContacts_;
+            const uint32_t key = r.type == 1 ? r.groupId : r.uin;
+            Positions::const_iterator at = positions.find(key);
+            if (at == positions.end()) {
+                if (!r.deleted) {
+                    positions[key] = contacts_.size();
                     contacts_.push_back(r);
-            } else if (r.deleted) {
-                contacts_[at].deleted = true;
-                contacts_[at].inRoster = false;
+                }
             } else {
-                unsigned privacy = contacts_[at].privacy;
-                uint32_t status = contacts_[at].status;
-                contacts_[at] = r;
-                contacts_[at].privacy = privacy;
-                contacts_[at].status = status;
+                ContactRecord &c = contacts_[at->second];
+                if (r.deleted) {
+                    c.deleted = true;
+                    c.inRoster = false;
+                } else {
+                    unsigned privacy = c.privacy;
+                    uint32_t status = c.status;
+                    c = r;
+                    c.privacy = privacy;
+                    c.status = status;
+                }
             }
         }
-        for (size_t i = 0; i < contacts_.size(); ++i)
-            if (contacts_[i].type == 0) {
-                if (contacts_[i].deleted && typingPeers_.erase(contacts_[i].uin))
+        for (size_t i = 0; i < contacts_.size(); ++i) {
+            ContactRecord &c = contacts_[i];
+            if (c.type == 0) {
+                if (c.deleted && typingPeers_.erase(c.uin))
                     stoppedTyping = true;
-                for (size_t j = 0; j < contacts_.size(); ++j)
-                    if (contacts_[j].type == 1 && contacts_[j].groupId == contacts_[i].groupId) {
-                        contacts_[i].group = contacts_[j].name;
-                        break;
-                    }
+                Positions::const_iterator group = groups.find(c.groupId);
+                if (group != groups.end())
+                    c.group = contacts_[group->second].name;
             }
+        }
         std::string error;
         if (!storage_->saveRoster(contacts_, error))
             note(error);
@@ -330,12 +345,16 @@ void Window::consume(const Event &e) {
         return;
     }
     if (e.type == Event::Receipt) {
+        bool iconChanged = false;
         std::map<uint32_t, ChatState>::iterator chat = chats_.find(e.uin);
         if (chat != chats_.end()) {
             for (size_t j = 0; j < chat->second.messages.size(); ++j) {
                 MessageRecord &m = chat->second.messages[j];
                 if (m.cookie == e.cookie && m.outgoing) {
-                    m.delivery = std::max(m.delivery, e.delivery);
+                    if (m.delivery < e.delivery) {
+                        m.delivery = e.delivery;
+                        iconChanged = true;
+                    }
                     if (!e.nativeId.empty())
                         m.nativeId = e.nativeId;
                 }
@@ -344,8 +363,9 @@ void Window::consume(const Event &e) {
         std::string error;
         if (e.uin && !storage_->updateReceipt(e.uin, e.cookie, e.delivery, e.nativeId, error))
             note(error);
-        if (view().kind == View::Chat)
-            rebuildChat();
+        if (iconChanged && view().kind == View::Chat && view().uin == e.uin &&
+            settingFlag(settings_, "show_receipts"))
+            QWidget::update();
         return;
     }
     if (e.type == Event::Typing) {
@@ -964,7 +984,9 @@ QString Window::messageHeader(const MessageRecord &m) const {
                             settingFlag(settings_, "display_date"), offset);
 }
 QString Window::messageText(const MessageRecord &m) const {
-    QString text = messageHeader(m);
+    return messageText(m, messageHeader(m));
+}
+QString Window::messageText(const MessageRecord &m, QString text) const {
     if (!text.isEmpty() && settingFlag(settings_, "show_newlines"))
         text += "\n";
     const std::string display = m.kind == 2 ? videoMessageText(m.text, m.url) : m.text;
@@ -1001,6 +1023,7 @@ void Window::openChat(uint32_t id, bool preload) {
     rebuildChat();
     if (preload)
         requestLastMessage(id);
+    restoreCircle(id, false);
 }
 void Window::requestLastMessage(uint32_t id) {
     if (!id || connectionState_ != Event::Online)
@@ -1441,8 +1464,26 @@ void Window::trimChats() {
         openChatOrder_.erase(
             std::remove(openChatOrder_.begin(), openChatOrder_.end(), oldest->first),
             openChatOrder_.end());
+        // Retire only this chat's preload/page. A late result (including an
+        // error) belongs to the evicted page, even if the chat has reopened.
+        for (std::map<uint32_t, uint32_t>::iterator target = pendingUin_.begin();
+             target != pendingUin_.end();) {
+            if (target->second == oldest->first) {
+                std::map<uint32_t, std::string>::iterator request = pending_.find(target->first);
+                if (request != pending_.end() &&
+                    (request->second == "chat-history" || request->second == "last")) {
+                    Command cancel(Command::CancelRequest);
+                    cancel.requestId = target->first;
+                    client_.submit(cancel);
+                    pending_.erase(request);
+                    pendingUin_.erase(target++);
+                    continue;
+                }
+            }
+            ++target;
+        }
         std::vector<MessageRecord>().swap(oldest->second.messages);
-        oldest->second.loaded = false;
+        oldest->second = ChatState(); // Keep the roster's chat marker, discard its page cursor.
         --loaded;
     }
 }

@@ -1,8 +1,11 @@
 #include "storage.h"
+#include "media_filename.h"
 #include "settings.h"
 #include "crypto.h"
 #include <dirent.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -60,6 +63,21 @@ bool removeFile(const std::string &path, std::string &error) {
         return true;
     error = std::string("Cannot remove local file: ") + strerror(errno);
     return false;
+}
+bool resetRandom(const std::string &s) {
+    return s.size() == 6 &&
+           s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") ==
+               std::string::npos;
+}
+bool resetDigits(const std::string &s) {
+    return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+}
+bool resetMedia(const std::string &name) {
+    if (name.size() < 12 || name.compare(0, 6, "media-") != 0 || !resetRandom(name.substr(6, 6)))
+        return false;
+    const std::string suffix = name.substr(12);
+    // Older clients could append a bare dot for a filename ending in ".".
+    return suffix.empty() || suffix == "." || validMediaSuffix(suffix);
 }
 bool validMessage(const MessageRecord &m) {
     return m.text.size() <= 65536 && m.senderName.size() <= 4096 && m.token.size() <= 4096 &&
@@ -166,15 +184,7 @@ bool cleanupCachedMedia(const std::string &base, std::string &error) {
                 break;
             }
             std::string fileName = item->d_name;
-            if (fileName.size() < 12 || fileName.compare(0, 6, "media-") != 0)
-                continue;
-            std::string random = fileName.substr(6, 6), suffix = fileName.substr(12);
-            if (random.find_first_not_of(
-                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") !=
-                std::string::npos)
-                continue;
-            if (!suffix.empty() && suffix != ".jpg" && suffix != ".3gp" && suffix != ".amr" &&
-                suffix != ".bin")
+            if (!resetMedia(fileName))
                 continue;
             std::string path = cache + "/" + fileName;
             if (lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && unlink(path.c_str()) < 0)
@@ -188,21 +198,6 @@ bool cleanupCachedMedia(const std::string &base, std::string &error) {
     return ok;
 }
 namespace {
-bool resetRandom(const std::string &s) {
-    return s.size() == 6 &&
-           s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") ==
-               std::string::npos;
-}
-bool resetDigits(const std::string &s) {
-    return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
-}
-bool resetMedia(const std::string &name) {
-    if (name.size() < 12 || name.compare(0, 6, "media-") != 0 || !resetRandom(name.substr(6, 6)))
-        return false;
-    const std::string suffix = name.substr(12);
-    return suffix.empty() || suffix == ".jpg" || suffix == ".3gp" || suffix == ".amr" ||
-           suffix == ".bin";
-}
 bool resetRecord(std::string name) {
     // atomicWrite creates exactly six random characters after this suffix.
     size_t temporary = name.rfind(".new-");
@@ -228,7 +223,45 @@ bool resetRecord(std::string name) {
     unsigned long n = strtoul(id.c_str(), &end, 10);
     return errno != ERANGE && !*end && n > 0 && n <= 4294967295UL;
 }
+// circle-UIN-TIME-SERIAL.3gp; earlier releases wrote capture-TIME-SERIAL.3gp
+// without an addressee. The native recorder stages either name with .captured.
+bool captureNumber(const std::string &s, uint32_t &value) {
+    if (!resetDigits(s) || s.size() > 10 || (s.size() > 1 && s[0] == '0'))
+        return false;
+    errno = 0;
+    const unsigned long n = strtoul(s.c_str(), 0, 10);
+    if (errno == ERANGE || n > 4294967295UL)
+        return false;
+    value = n;
+    return true;
+}
+bool circleName(std::string name, uint32_t &recipient, bool &staged) {
+    staged = name.size() > 9 && name.compare(name.size() - 9, 9, ".captured") == 0;
+    if (staged)
+        name.erase(name.size() - 9);
+    if (name.size() < 4 || name.compare(name.size() - 4, 4, ".3gp") != 0)
+        return false;
+    name.erase(name.size() - 4);
+    size_t start = 8;
+    recipient = 0;
+    if (name.compare(0, 7, "circle-") == 0) {
+        const size_t dash = name.find('-', 7);
+        if (dash == std::string::npos || !captureNumber(name.substr(7, dash - 7), recipient) ||
+            !recipient)
+            return false;
+        start = dash + 1;
+    } else if (name.compare(0, 8, "capture-") != 0)
+        return false;
+    const size_t dash = name.find('-', start);
+    uint32_t stamp, serial;
+    return dash != std::string::npos && captureNumber(name.substr(start, dash - start), stamp) &&
+           captureNumber(name.substr(dash + 1), serial) && serial;
+}
 bool resetCapture(const std::string &name) {
+    uint32_t recipient;
+    bool staged;
+    if (circleName(name, recipient, staged))
+        return true;
     if (name.compare(0, 8, "capture-") != 0)
         return false;
     const size_t dot = name.rfind('.'), dash = name.find('-', 8);
@@ -384,6 +417,115 @@ bool Storage::setAccount(const std::string &host, unsigned port, uint32_t uin, s
         return false;
     scope_ = dir;
     return true;
+}
+std::string Storage::newCirclePath(uint32_t recipient) const {
+    if (scope_.empty())
+        return "";
+    static uint32_t serial;
+    const std::string prefix = scope_ + "/" +
+        (recipient ? "circle-" + decimal(recipient) : std::string("capture")) +
+        "-" + decimal((uint32_t)time(0)) + "-";
+    for (;;) {
+        const std::string path = prefix + decimal(++serial) + ".3gp";
+        struct stat st;
+        if (lstat(path.c_str(), &st) == -1) {
+            if (errno != ENOENT)
+                return "";
+            if (lstat((path + ".captured").c_str(), &st) == -1)
+                return errno == ENOENT ? path : "";
+        }
+    }
+}
+namespace {
+// Reserve exclusively before rename: never replace a pre-existing name, even
+// on the phone's removable filesystems where hard links aren't supported.
+bool moveToFreeName(const std::string &from, const std::string &to) {
+    if (to.empty())
+        return false;
+    const int fd = open(to.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return false;
+    close(fd);
+    if (!rename(from.c_str(), to.c_str()))
+        return true;
+    unlink(to.c_str());
+    return false;
+}
+bool sameClip(const std::string &a, const std::string &b) {
+    int fd[2] = {open(a.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK),
+                 open(b.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK)};
+    struct stat sa, sb;
+    bool same = fd[0] >= 0 && fd[1] >= 0 && fstat(fd[0], &sa) == 0 && fstat(fd[1], &sb) == 0 &&
+                S_ISREG(sa.st_mode) && S_ISREG(sb.st_mode) && sa.st_size == sb.st_size;
+    char first[2048], second[2048];
+    while (same) {
+        ssize_t n = read(fd[0], first, sizeof(first));
+        if (n < 0 || read(fd[1], second, sizeof(second)) != n || memcmp(first, second, n))
+            same = false;
+        if (n <= 0)
+            break;
+    }
+    for (int i = 0; i < 2; ++i)
+        if (fd[i] >= 0)
+            close(fd[i]);
+    return same;
+}
+} // namespace
+std::string Storage::adoptLegacyCircle(const std::string &path, uint32_t recipient) const {
+    const size_t slash = path.rfind('/');
+    uint32_t oldRecipient;
+    bool staged;
+    struct stat st;
+    if (!recipient || scope_.empty() || slash == std::string::npos || path.substr(0, slash) != scope_ ||
+        !circleName(path.substr(slash + 1), oldRecipient, staged) || oldRecipient || staged ||
+        lstat(path.c_str(), &st) || !S_ISREG(st.st_mode))
+        return "";
+    const std::string destination = newCirclePath(recipient);
+    return moveToFreeName(path, destination) ? destination : "";
+}
+void Storage::recoverCircles(CircleDrafts &clips, bool (*complete)(const char *, bool &)) const {
+    clips.clear();
+    std::string error;
+    DIR *dir = 0;
+    if (scope_.empty() || !resetOpen(base_ + "/accounts", dir, error) || !dir)
+        return;
+    closedir(dir);
+    if (!resetOpen(scope_, dir, error) || !dir)
+        return;
+    CircleDrafts staged;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != 0) {
+        uint32_t recipient;
+        bool temporary, truncated = false;
+        if (!circleName(entry->d_name, recipient, temporary))
+            continue;
+        const std::string path = scope_ + "/" + entry->d_name;
+        struct stat st;
+        if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode))
+            continue;
+        if (st.st_size && complete(path.c_str(), truncated))
+            (temporary ? staged : clips).insert(std::make_pair(recipient, path));
+        else if (!st.st_size || truncated)
+            resetFile(path, error);
+    }
+    closedir(dir);
+    // Rename only after the scan: readdir need not report both sides of a rename.
+    for (CircleDrafts::iterator i = staged.begin(); i != staged.end(); ++i) {
+        const std::string &stage = i->second;
+        std::string destination = stage.substr(0, stage.size() - 9);
+        struct stat st;
+        if (lstat(destination.c_str(), &st) == 0) {
+            if (S_ISREG(st.st_mode) && sameClip(stage, destination)) {
+                resetFile(stage, error);
+                continue;
+            }
+            // A different version may contain the only intact original.
+            destination = newCirclePath(i->first);
+        } else if (errno != ENOENT)
+            continue;
+        if (moveToFreeName(stage, destination))
+            clips.insert(std::make_pair(i->first, destination));
+    }
 }
 std::string Storage::file(const char *kind, uint32_t uin) const {
     return scope_.empty() ? "" : scope_ + "/" + kind + "-" + decimal(uin) + ".dat";

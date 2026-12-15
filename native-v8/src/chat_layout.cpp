@@ -138,8 +138,8 @@ class Wrapper {
     }
 };
 } // namespace
-ChatLayout layoutChatText(const ChatText &text, const QFont &font, int width, int firstLineIndent) {
-    ChatLayout layout;
+static void wrapChatText(ChatLayout &layout, const ChatText &text, const QFont &font,
+                         int width, int firstLineIndent) {
     QFont bold = font;
     bold.setBold(true);
     QFontMetrics normalMetrics(font), boldMetrics(bold);
@@ -150,7 +150,49 @@ ChatLayout layoutChatText(const ChatText &text, const QFont &font, int width, in
         wrapper.separate();
     wrapper.text(text.body, normalMetrics, false);
     wrapper.finish();
+}
+ChatLayout layoutChatText(const ChatText &text, const QFont &font, int width, int firstLineIndent) {
+    ChatLayout layout;
+    wrapChatText(layout, text, font, width, firstLineIndent);
     return layout;
+}
+void ChatLayoutCache::clear() {
+    entries_.clear();
+    characters_ = 0;
+}
+const ChatLayout &ChatLayoutCache::get(const QString &formatted, const QString &header,
+                                       bool newLine, bool historical, const QFont &font,
+                                       int width, int indent) {
+    if (width != width_ || font != font_) {
+        clear();
+        width_ = width;
+        font_ = font;
+    }
+    for (std::list<Entry>::iterator i = entries_.begin(); i != entries_.end(); ++i) {
+        if (i->indent == indent && i->newLine == newLine && i->historical == historical &&
+            i->formatted == formatted && i->header == header) {
+            entries_.splice(entries_.begin(), entries_, i);
+            return entries_.front().layout;
+        }
+    }
+    // A long selected message can fill the screen on its own. Keep its
+    // layout once, evicting other rows instead of multiplying that cost.
+    while (!entries_.empty() &&
+           (entries_.size() >= 12 || characters_ + formatted.length() > 8192)) {
+        characters_ -= entries_.back().formatted.length();
+        entries_.pop_back();
+    }
+    entries_.push_front(Entry());
+    Entry &entry = entries_.front();
+    entry.formatted = formatted;
+    entry.header = header;
+    entry.newLine = newLine;
+    entry.historical = historical;
+    entry.indent = indent;
+    wrapChatText(entry.layout, splitChatText(formatted, header, newLine, historical),
+                 font, width, indent);
+    characters_ += formatted.length();
+    return entry.layout;
 }
 QColor chatHeaderColor(bool outgoing, const QColor &background) {
     const int light =

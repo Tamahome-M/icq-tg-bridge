@@ -7,6 +7,7 @@
 #define private public
 #include "capture.h"
 #undef private
+#include "capture_media.h"
 #include <qapplication.h>
 #include <qarray.h>
 #include <dlfcn.h>
@@ -46,6 +47,9 @@ int main(int argc, char **argv) {
     nativeData->duplicate(sample, sizeof(sample));
     assert(native->isEmpty() &&
            capture.saveCameraResult(reinterpret_cast<QDialog *>(dialog.bytes), staged));
+    tmm::CameraVideoInfo video;
+    assert(capture.saveCameraResult(reinterpret_cast<QDialog *>(dialog.bytes), staged, &video, true));
+    assert(!video.orientationKnown && !memcmp(nativeData->data(), sample, sizeof(sample)));
     nativeData->resize(0); // The persisted result survives native result cleanup.
     FILE *saved = fopen(staged.local8Bit().data(), "rb");
     char readback[sizeof(sample) + 1];
@@ -56,6 +60,11 @@ int main(int argc, char **argv) {
     *native = staged;
     QString copiedPath = QString(directory) + "/copied.3gp";
     assert(capture.saveCameraResult(reinterpret_cast<QDialog *>(dialog.bytes), copiedPath));
+    assert(capture.saveCameraResult(reinterpret_cast<QDialog *>(dialog.bytes), copiedPath, &video, true));
+    assert(!video.orientationKnown);
+    saved = fopen(copiedPath.local8Bit().data(), "rb");
+    assert(saved && fread(readback, 1, sizeof(readback), saved) == sizeof(sample) && !fclose(saved));
+    assert(!memcmp(readback, sample, sizeof(sample)));
     *native = QString::null;
     assert(!capture.saveCameraResult(reinterpret_cast<QDialog *>(dialog.bytes), copiedPath));
     nativeData->duplicate(sample, sizeof(sample));

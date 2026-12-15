@@ -61,7 +61,63 @@ static void historyOff() {
     assert(restart.appendHistory(message.uin, message, error));
     assert(restart.loadHistory(message.uin, messages) && messages.size() == 1);
 }
+static bool clipCheck(const char *path, bool &truncated) {
+    std::string content;
+    assert(readBounded(path, content, 100));
+    truncated = content == "cut";
+    return content == "good" || content == "good second";
+}
+static void recoverCircles() {
+    char pattern[] = "/tmp/tmm-circle-recovery-XXXXXX";
+    assert(mkdtemp(pattern));
+    Storage store(pattern);
+    std::string error;
+    assert(store.setAccount("one", 5190, 123456, error));
+    const std::string dir = store.accountDir() + "/";
+    const std::string clip = store.newCirclePath(1000001);
+    const std::string other = store.newCirclePath(1000002);
+    const std::string orphan = dir + "capture-12345-1.3gp";
+    const std::string empty = dir + "circle-1000001-12345-3.3gp";
+    const std::string cut = dir + "circle-1000001-12345-4.3gp.captured";
+    const std::string alternate = dir + "circle-1000003-12345-1.3gp";
+    const std::string user = dir + "circle-0123-12345-3.3gp";
+    const std::string unknown = dir + "circle-123-12345-3.3gp";
+    const std::string link = dir + "circle-1000004-12345-4.3gp";
+    assert(atomicWrite(clip + ".captured", "good", error));
+    assert(atomicWrite(other, "good", error));
+    assert(atomicWrite(other + ".captured", "good", error));
+    assert(atomicWrite(alternate, "good", error));
+    assert(atomicWrite(alternate + ".captured", "good second", error));
+    assert(atomicWrite(orphan, "good", error));
+    assert(atomicWrite(empty, "", error));
+    assert(atomicWrite(cut, "cut", error));
+    assert(atomicWrite(user, "cut", error));
+    assert(atomicWrite(unknown, "future camera format", error));
+    assert(!symlink(user.c_str(), link.c_str()));
+    assert(atomicWrite(link + ".captured", "good", error));
+    Storage::CircleDrafts drafts;
+    assert(store.setAccount("other", 5190, 123456, error));
+    store.recoverCircles(drafts, clipCheck);
+    assert(drafts.empty() && store.adoptLegacyCircle(orphan, 1000001).empty());
+    assert(store.setAccount("one", 5190, 123456, error));
+    store.recoverCircles(drafts, clipCheck);
+    assert(drafts.size() == 6 && drafts.count(1000003) == 2 && drafts.count(0) == 1);
+    assert(drafts.find(1000001)->second == clip && drafts.find(1000002)->second == other);
+    assert(access((clip + ".captured").c_str(), F_OK) && access(empty.c_str(), F_OK));
+    assert(access((other + ".captured").c_str(), F_OK) && access(cut.c_str(), F_OK));
+    struct stat st;
+    assert(!lstat(link.c_str(), &st) && S_ISLNK(st.st_mode));
+    std::string text;
+    assert(readBounded(user, text, 100) && text == "cut");
+    assert(readBounded(unknown, text, 100) && text == "future camera format");
+    assert(store.adoptLegacyCircle(clip, 1000005).empty());
+    assert(!store.adoptLegacyCircle(orphan, 1000005).empty());
+    assert(access(orphan.c_str(), F_OK));
+    store.recoverCircles(drafts, clipCheck);
+    assert(drafts.size() == 6 && !drafts.count(0) && drafts.count(1000005) == 1);
+}
 int main() {
+    recoverCircles();
     historyOff();
     char pattern[] = "/tmp/tmm-storage-XXXXXX";
     char *root = mkdtemp(pattern);
@@ -212,10 +268,21 @@ int main() {
     assert(a.clearHistory(m.uin, error));
     assert(ensureDirectory(first + "/cache", error));
     assert(atomicWrite(first + "/cache/media-Ab12xZ.jpg", "download", error));
+    assert(atomicWrite(first + "/cache/media-Q123Az.PDF", "document", error));
+    assert(atomicWrite(first + "/cache/media-Q123Az.", "legacy trailing dot", error));
+    assert(atomicWrite(first + "/cache/media-Q123Az.longextension1", "unknown", error));
+    assert(atomicWrite(first + "/cache/media-Q123Az.mp3.keep", "unknown", error));
+    assert(symlink((base + "/outside.dat").c_str(), (first + "/cache/media-Q123Az.zip").c_str()) == 0);
     assert(atomicWrite(first + "/cache/my-photo.jpg", "user file", error));
     assert(atomicWrite(first + "/capture-123.jpg", "unsent photo", error));
     assert(cleanupCachedMedia(base, error));
     assert(access((first + "/cache/media-Ab12xZ.jpg").c_str(), F_OK) < 0);
+    assert(access((first + "/cache/media-Q123Az.PDF").c_str(), F_OK) < 0);
+    assert(access((first + "/cache/media-Q123Az.").c_str(), F_OK) < 0);
+    assert(access((first + "/cache/media-Q123Az.longextension1").c_str(), F_OK) == 0);
+    assert(access((first + "/cache/media-Q123Az.mp3.keep").c_str(), F_OK) == 0);
+    struct stat cacheLink;
+    assert(lstat((first + "/cache/media-Q123Az.zip").c_str(), &cacheLink) == 0 && S_ISLNK(cacheLink.st_mode));
     assert(access((first + "/cache/my-photo.jpg").c_str(), F_OK) == 0);
     assert(access((first + "/capture-123.jpg").c_str(), F_OK) == 0);
     // Reset spans every managed account, but never a user file or link target.

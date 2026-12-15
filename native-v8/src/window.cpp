@@ -148,7 +148,7 @@ Window::~Window() {
     player_.stop();
     capture_.cancel();
     outgoingRequest_ = 0;
-    discardAttachment();
+    discardAttachment(true);
     mediaCache_.clear();
     if (!managedMediaPath_.empty())
         unlink(managedMediaPath_.c_str());
@@ -198,6 +198,8 @@ void Window::syncSystemMenu() {
                       bottom);
 }
 void Window::update() {
+    if (stack_.empty() || (view().kind != View::Chat && view().kind != View::History))
+        chatLayouts_.clear();
     if (isVisible() && !closed_)
         scheduleTick();
     updateSystemStatusIcon();
@@ -355,11 +357,20 @@ void Window::markVisibleChatRead() {
     if (chat != chats_.end())
         chat->second.unread = 0;
 }
-QString Window::name(uint32_t id) const {
+size_t Window::contactPosition(uint32_t id) const {
+    std::map<uint32_t, size_t>::const_iterator found = rosterContacts_.find(id);
+    if (found != rosterContacts_.end() && found->second < contacts_.size() &&
+        contacts_[found->second].uin == id)
+        return found->second;
+    // Includes contacts first seen in an incoming message or a search result.
     for (size_t i = 0; i < contacts_.size(); ++i)
         if (contacts_[i].uin == id)
-            return u(contacts_[i].name);
-    return number(id);
+            return i;
+    return contacts_.size();
+}
+QString Window::name(uint32_t id) const {
+    const size_t at = contactPosition(id);
+    return at == contacts_.size() ? number(id) : u(contacts_[at].name);
 }
 QString Window::status(uint32_t value) const {
     switch (statusIcon(value)) {
@@ -382,10 +393,8 @@ QString Window::status(uint32_t value) const {
     }
 }
 ContactRecord *Window::contact(uint32_t id) {
-    for (size_t i = 0; i < contacts_.size(); ++i)
-        if (contacts_[i].uin == id)
-            return &contacts_[i];
-    return 0;
+    const size_t at = contactPosition(id);
+    return at == contacts_.size() ? 0 : &contacts_[at];
 }
 void Window::updateSystemStatusIcon() {
     StatusIconV8::configureApplication(
@@ -667,6 +676,7 @@ void Window::inputStateChanged(int windowId, bool active) {
     inputIndicator_->activate(windowId, active);
 }
 void Window::systemThemeChanged() {
+    chatLayouts_.clear();
     StatusIconV8::themeChanged();
     setPalette(QApplication::palette());
     if (systemChrome_)
@@ -960,19 +970,13 @@ const MessageRecord *Window::rowMessage(const View &v, const Row &r) const {
     }
     return 0;
 }
-ChatLayout Window::layoutMessage(const View &v, const Row &r) const {
-    const MessageRecord *message = rowMessage(v, r);
-    // Rows may predate a formatting preference or a contact-name refresh.
-    // Use the record so current header/body formatting stays consistent.
-    const QString formatted = message ? messageText(*message) : r.text;
-    const ChatText text =
-        splitChatText(formatted, message ? messageHeader(*message) : QString::null,
-                      settingFlag(settings_, "show_newlines"), message && !message->time);
-    const bool hasIcon =
-        message && (settingFlag(settings_, "show_icons") ||
-                    (message->outgoing && settingFlag(settings_, "show_receipts")));
-    return layoutChatText(text, chatFont(), width() - listTextLeft - listTextRight,
-                          hasIcon ? 17 : 0);
+const ChatLayout &Window::layoutMessage(const MessageRecord &message) const {
+    const QString header = messageHeader(message);
+    const bool hasIcon = settingFlag(settings_, "show_icons") ||
+                         (message.outgoing && settingFlag(settings_, "show_receipts"));
+    return chatLayouts_.get(messageText(message, header), header, settingFlag(settings_, "show_newlines"),
+                            !message.time, chatFont(), width() - listTextLeft - listTextRight,
+                            hasIcon ? 17 : 0);
 }
 int Window::rowHeight(const Row &r) const {
     if (view().kind == View::Roster)
@@ -982,8 +986,8 @@ int Window::rowHeight(const Row &r) const {
     if (view().kind != View::Chat && view().kind != View::History &&
         view().context != "contact-info")
         return std::max(30, fontMetrics().height() + 10);
-    if (rowMessage(view(), r))
-        return std::max(30, layoutMessage(view(), r).height + 10);
+    if (const MessageRecord *message = rowMessage(view(), r))
+        return std::max(30, layoutMessage(*message).height + 10);
     QFontMetrics metrics(chatFont());
     return std::max(30,
                     metrics.boundingRect(0, 0, std::max(1, width() - listTextLeft - listTextRight),
@@ -1002,20 +1006,23 @@ void Window::drawList(QPainter &p) {
     QFont bold = regular;
     bold.setBold(true);
     int available = height() - 56;
-    if (v.selected < v.top)
-        v.top = v.selected;
+    v.top = std::max(0, std::min(v.top, v.selected));
+    // Walk back from the selection. Jumping to the latest message in a
+    // history page should measure only the rows that could fit on screen.
     int used = 0;
-    for (int i = v.top; i <= v.selected && i < (int)v.rows.size(); ++i)
+    for (int i = std::min(v.selected, int(v.rows.size()) - 1); i >= v.top; --i) {
         used += std::min(available, rowHeight(v.rows[i]));
-    while (used > available && v.top < v.selected) {
-        used -= std::min(available, rowHeight(v.rows[v.top]));
-        ++v.top;
+        if (used > available) {
+            v.top = i + 1;
+            break;
+        }
     }
+    const ChatLayout emptyLayout;
     p.setClipRect(0, 29, width(), available);
     int y = 29;
     for (int i = v.top; i < (int)v.rows.size() && y < height() - 27; ++i) {
         const MessageRecord *m = chat ? rowMessage(v, v.rows[i]) : 0;
-        const ChatLayout layout = m ? layoutMessage(v, v.rows[i]) : ChatLayout();
+        const ChatLayout &layout = m ? layoutMessage(*m) : emptyLayout;
         const int h = m ? std::max(30, layout.height + 10) : rowHeight(v.rows[i]);
         bool selected = i == v.selected;
         const QColor selectedBackground =
@@ -1088,20 +1095,28 @@ void Window::drawList(QPainter &p) {
     p.setFont(font());
 }
 void Window::paintEvent(QPaintEvent *event) {
-    syncSystemMenu();
-    if (frame_.size() != size())
+    const QRect area = event->rect().intersect(rect());
+    const bool resized = frame_.size() != size();
+    const bool headerOnly = !resized && area.bottom() < 29 && !stack_.empty() && !locked_ &&
+                            !connectionProgressVisible() && !fullScreenMedia() && editor_ &&
+                            editor_->isHidden();
+    if (!headerOnly)
+        syncSystemMenu();
+    if (resized)
         frame_.resize(size());
     if (frame_.isNull())
         return;
     QPainter buffered(&frame_);
     buffered.setFont(font());
-    drawFrame(buffered);
+    if (headerOnly)
+        drawHeader(buffered);
+    else
+        drawFrame(buffered);
     buffered.end();
     // Present a completed frame. Painting the background directly to the
     // framebuffer exposes a blank menu between key presses on the V8.
     // The QWidget painter keeps native editor/video children clipped out.
     QPainter screen(this);
-    const QRect area = event->rect().intersect(rect());
     screen.drawPixmap(area.x(), area.y(), frame_, area.x(), area.y(), area.width(), area.height());
 }
 void Window::drawFrame(QPainter &p) {

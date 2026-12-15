@@ -9,6 +9,7 @@ class QDialog;
 namespace tmm {
 class VoiceCapture;
 class CameraUiV8;
+struct CameraVideoInfo;
 class CaptureController : public QObject {
     Q_OBJECT
   public:
@@ -26,6 +27,7 @@ class CaptureController : public QObject {
     bool setCoverClosed(bool closed);
     bool coverActive() const;
     QString coverStatus() const { return coverStatus_; }
+    bool originalOrientation() const { return originalOrientation_; }
     void stop();
     void cancel();
     bool busy() const;
@@ -41,12 +43,13 @@ class CaptureController : public QObject {
     void camera(const QString &destination, bool video, int seconds, bool useCover = false,
                 bool compact = false);
     QString cameraFileName(QDialog *) const;
-    bool saveCameraResult(QDialog *, const QString &destination) const;
+    bool saveCameraResult(QDialog *, const QString &destination, CameraVideoInfo *video = 0,
+                          bool rotate = false) const;
     static void fitPhotoSize(int &width, int &height, int maximumWidth, int maximumHeight);
     QWidget *window_;
     QDialog *dialog_;
     CameraUiV8 *videoUi_; // Only while the opted-in dialog is executing.
-    bool coverFailed_;
+    bool coverFailed_, originalOrientation_;
     bool busy_, cancelled_;
     void *cameraLibrary_, *cameraEngineLibrary_;
     void *(*globalModel_)(void *);

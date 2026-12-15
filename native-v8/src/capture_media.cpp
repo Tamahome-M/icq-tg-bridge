@@ -2,6 +2,8 @@
 #include <cstdio>
 #include <cstring>
 #include <stdint.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
 namespace tmm {
 namespace {
@@ -28,7 +30,7 @@ struct Box {
                read(f, data + offset, out, count);
     }
 };
-bool next(FILE *f, unsigned long &at, unsigned long end, unsigned &budget, Box &box) {
+bool next(FILE *f, unsigned long &at, unsigned long end, unsigned &budget, Box &box, bool *truncated = 0) {
     unsigned char bytes[8];
     if (!budget || at + 8 > end || !read(f, at, bytes, 8))
         return false;
@@ -43,8 +45,12 @@ bool next(FILE *f, unsigned long &at, unsigned long end, unsigned &budget, Box &
         head = 16;
     } else if (!size)
         size = end - at;
-    if (size < head || size > end - at)
+    if (size < head || size > end - at) {
+        if (truncated && size > end - at &&
+            (box.is("ftyp") || box.is("mdat") || box.is("moov") || box.is("free")))
+            *truncated = true;
         return false;
+    }
     box.data = at + head;
     at += static_cast<unsigned long>(size);
     box.end = at;
@@ -57,12 +63,15 @@ bool findBox(FILE *f, const Box &parent, unsigned &budget, const char *type, Box
             return true;
     return false;
 }
-bool getMovie(FILE *f, unsigned &budget, Box &movie) {
-    struct stat st;
-    if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode) || st.st_size < 8 ||
-        st.st_size > 16 * 1024 * 1024)
-        return false;
-    Box file = {0, static_cast<unsigned long>(st.st_size), {0}};
+bool getMovie(FILE *f, unsigned &budget, Box &movie, unsigned long size = 0) {
+    if (!size) {
+        struct stat st;
+        if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode) || st.st_size < 8 ||
+            st.st_size > 16 * 1024 * 1024)
+            return false;
+        size = static_cast<unsigned long>(st.st_size);
+    }
+    Box file = {0, size, {0}};
     return findBox(f, file, budget, "moov", movie);
 }
 unsigned movieDuration(FILE *f) {
@@ -84,10 +93,10 @@ void put32(unsigned char *p, uint32_t value) {
         value >>= 8;
     }
 }
-bool videoHeader(FILE *f, Box &tkhd, Box &media) {
+bool videoHeader(FILE *f, unsigned size, Box &tkhd, Box &media) {
     unsigned budget = 10000;
     Box movie, track, handler;
-    if (!getMovie(f, budget, movie))
+    if (!getMovie(f, budget, movie, size))
         return false;
     unsigned long at = movie.data;
     while (next(f, at, movie.end, budget, track)) {
@@ -120,21 +129,22 @@ void encodedSize(FILE *f, const Box &media, unsigned &width, unsigned &height) {
         height = h;
     }
 }
-bool orient(FILE *f, bool rotate, unsigned &width, unsigned &height) {
+bool orientation(FILE *f, unsigned size, bool rotate, CameraVideoInfo &info,
+                 unsigned &patchAt, unsigned char *m) {
     Box tkhd, media;
-    unsigned char version, m[44];
-    if (!videoHeader(f, tkhd, media) || !tkhd.get(f, 0, &version, 1) || version > 1)
+    unsigned char version;
+    if (!videoHeader(f, size, tkhd, media) || !tkhd.get(f, 0, &version, 1) || version > 1)
         return false;
     // tkhd v1 has two 64-bit timestamps and a 64-bit duration.
     const unsigned offset = version ? 52 : 40;
-    if (!tkhd.get(f, offset, m, sizeof(m)))
+    if (!tkhd.get(f, offset, m, 44))
         return false;
     uint32_t w = u32(m + 36), h = u32(m + 40);
     if (!w || !h || (w | h) & 0x8000ffffU)
         return false;
-    width = w >> 16;
-    height = h >> 16;
-    encodedSize(f, media, width, height);
+    info.width = w >> 16;
+    info.height = h >> 16;
+    encodedSize(f, media, info.width, info.height);
     if (!rotate)
         return true;
     // Matrix translations must stay in presentation coordinates (w, h).
@@ -152,16 +162,72 @@ bool orient(FILE *f, bool rotate, unsigned &width, unsigned &height) {
     put32(m + 16, 0U - d);
     put32(m + 24, a == one ? w : c == one ? h : 0);
     put32(m + 28, b == one ? w : d == one ? h : 0);
-    return !std::fseek(f, tkhd.data + offset, SEEK_SET) && std::fwrite(m, 1, 32, f) == 32;
+    patchAt = tkhd.data + offset;
+    return true;
 }
 } // namespace
-bool orientCapturedVideo(const char *path, bool rotate, unsigned &width, unsigned &height) {
-    width = height = 0;
-    FILE *f = path ? std::fopen(path, rotate ? "r+b" : "rb") : 0;
-    if (!f)
+bool saveCameraVideo(FILE *source, unsigned size, const char *destination, bool rotate,
+                     CameraVideoInfo &info) {
+    info = CameraVideoInfo();
+    if (!source || !size || size > 16 * 1024 * 1024)
         return false;
-    bool ok = orient(f, rotate, width, height);
-    return std::fclose(f) == 0 && ok;
+    unsigned patchAt = 0;
+    unsigned char matrix[44];
+    info.orientationKnown = orientation(source, size, rotate, info, patchAt, matrix);
+    if (std::fseek(source, 0, SEEK_SET))
+        return false;
+    FILE *out = std::fopen(destination, "wb");
+    if (!out)
+        return false;
+    unsigned char buffer[8192];
+    unsigned at = 0;
+    while (at < size) {
+        unsigned count = size - at < sizeof(buffer) ? size - at : sizeof(buffer);
+        if (std::fread(buffer, 1, count, source) != count)
+            break;
+        if (rotate && info.orientationKnown && patchAt < at + count && at < patchAt + 32) {
+            unsigned first = at > patchAt ? at : patchAt;
+            unsigned end = at + count < patchAt + 32 ? at + count : patchAt + 32;
+            std::memcpy(buffer + (first - at), matrix + (first - patchAt), end - first);
+        }
+        if (std::fwrite(buffer, 1, count, out) != count)
+            break;
+        at += count;
+    }
+    return std::fclose(out) == 0 && at == size;
+}
+bool hasCompleteCameraVideo(const char *path, bool &truncated) {
+    truncated = false;
+    if (!path)
+        return false;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    FILE *in = fdopen(fd, "rb");
+    if (!in) {
+        close(fd);
+        return false;
+    }
+    struct stat st;
+    Box tkhd, media;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 8 &&
+              st.st_size <= 16 * 1024 * 1024;
+    bool data = false;
+    if (ok) {
+        unsigned budget = 10000;
+        unsigned long at = 0, end = static_cast<unsigned long>(st.st_size);
+        Box box;
+        while (next(in, at, end, budget, box, &truncated))
+            if (box.is("mdat") && box.end > box.data)
+                data = true;
+        unsigned char version, dimensions[8];
+        ok = at == end && data && videoHeader(in, end, tkhd, media) &&
+             tkhd.get(in, 0, &version, 1) && version <= 1 &&
+             tkhd.get(in, version == 1 ? 88 : 76, dimensions, sizeof(dimensions)) &&
+             u32(dimensions) != 0 && u32(dimensions + 4) != 0;
+    }
+    std::fclose(in);
+    return ok;
 }
 unsigned captureDuration(const char *path) {
     if (!path)

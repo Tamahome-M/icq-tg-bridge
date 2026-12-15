@@ -21,11 +21,10 @@ void row(View &v, const char *text, const char *action, uint32_t id = 0, unsigne
 bool hasUrl(const MessageRecord *message) {
     return message && !javaMessageUrls(message->text).empty();
 }
-void replyAction(View &v, const MessageRecord *message) {
+void pinMessageAndAddReply(View &v, const MessageRecord *message) {
     if (!message || !v.uin)
         return;
-    // Freeze the selected row before opening the popup. A new incoming
-    // message can move the cursor while the menu is on screen.
+    // All message commands use this snapshot until their menu is dismissed.
     v.messages.push_back(*message);
     row(v, "Ответить", "reply", v.uin);
 }
@@ -141,6 +140,8 @@ void Window::chatMenu() {
     row(v, "Копировать", "copy-message", id); // 4
     row(v, "Снять фото", "capture-photo", id);
     row(v, "Записать голосовое", "capture-voice", id);
+    if (recoveredCircles_.count(0))
+        row(v, "Восстановить кружок сюда", "circle-restore-legacy", id);
     row(v, "Записать кружок", "capture-video", id);
     row(v, "Отправить файл", "upload-file", id);
     row(v, "Отправить фото/видео", "upload-media", id);
@@ -164,7 +165,7 @@ void Window::chatMenu() {
         row(v, "Полная запись", "audio-browser", id);
     if (message && !message->token.empty() && message->kind == 4)
         row(v, "Скачать файл", "file", id);
-    replyAction(v, message);
+    pinMessageAndAddReply(v, message);
     row(v, "Написать", "compose", id); // 1
     if (entry && entry->noAuth)
         row(v, "Запрос авторизации", "auth-request", id);
@@ -187,7 +188,7 @@ void Window::messageMenu() {
         row(v, "Обсуждение", "discussion", message->discussionUin); // 4
     if (view().more)
         row(v, "Ещё", "history-more", v.uin); // 3
-    replyAction(v, message);
+    pinMessageAndAddReply(v, message);
     if (message && !message->nativeId.empty())
         row(v, "Цитировать", "quote-select", v.uin);
     bool quoting = false;

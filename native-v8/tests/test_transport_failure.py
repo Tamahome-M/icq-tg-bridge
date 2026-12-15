@@ -7,7 +7,7 @@ import tempfile
 from test_network import Phone, compile_driver, Config, Storage, OscarServer, C
 
 
-async def scenario(binary, folder, encrypted, upload):
+async def scenario(binary, folder, encrypted, upload, automatic=False):
     cfg = Config()
     cfg.oscar_host = cfg.bos_host = '127.0.0.1'
     cfg.oscar_port = 0
@@ -32,11 +32,14 @@ async def scenario(binary, folder, encrypted, upload):
     await server.start()
     port = server._server.sockets[0].getsockname()[1]
     cfg.oscar_port = cfg.bos_port = port
+    env = dict(os.environ, TMM_TEST_DISABLE_KEEPALIVE='1')
+    if automatic:
+        env['TMM_TEST_RECONNECT'] = '1'
     process = await asyncio.create_subprocess_exec(
         str(binary), str(port), str(int(encrypted)), '1', str(folder),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=dict(os.environ, TMM_TEST_DISABLE_KEEPALIVE='1'))
+        env=env)
     phone = Phone(process)
 
     async def line(value):
@@ -59,8 +62,18 @@ async def scenario(binary, folder, encrypted, upload):
             await phone.command(20, 80, who, path=source)
         else:
             await phone.command(0, 80, who, text='Must not be delivered')
-        await phone.wait(lambda e: e.get('type') == 12)
-        await phone.wait(lambda e: e.get('type') == 0 and e.get('state') == 0)
+        # The first command stalls in send(). These two are accepted by the UI
+        # but cannot reach the worker before the old connection fails.
+        await phone.command(0, 82, who, text='Still waiting in the old queue')
+        await phone.command(13, 83, who)
+        await line('release-send-failure')
+        await phone.wait(lambda e: 'fault_count' in e)
+        failed = await phone.wait(lambda e: e.get('type') == 12 and e.get('id') == 80)
+        assert failed['uin'] == who and 'неизвестен' in failed['text'], failed
+        for ident in (82, 83):
+            aborted = await phone.wait(lambda e: e.get('type') == 12 and e.get('id') == ident)
+            assert aborted['uin'] == who and 'до отправки' in aborted['text'], aborted
+        await phone.wait(lambda e: e.get('type') == 0 and e.get('state') == (3 if automatic else 0))
         await line('send-fault-count')
         state = await phone.wait(lambda e: 'fault_count' in e)
         assert state['fault_prefix_bytes'] == 3, state
@@ -69,12 +82,17 @@ async def scenario(binary, folder, encrypted, upload):
         assert not sent, sent
         await line('clear-send-failure')
         await phone.wait(lambda e: 'fault_count' in e)
-        await line('start')
+        if not automatic:
+            await line('start')
         await phone.wait(lambda e: e.get('type') == 0 and e.get('state') == 2
-                         and e.get('generation') == 2)
+                         and e.get('generation') == (1 if automatic else 2))
         await phone.command(2, 81, mode=C.STATUS_AWAY)
         assert (await phone.response(81, 13))['flag']
-        assert not sent, 'failed send/upload was replayed after reconnect'
+        await phone.command(13, 84, who)
+        assert (await phone.response(84, 8))['fields']['name'] == 'IO test'
+        assert not sent, 'a command from the previous connection reached the new session'
+        assert not any(e.get('id') in (80, 82, 83) and e.get('type') in (3, 8, 12, 13)
+                       for e in phone.events), phone.events
     finally:
         if process.returncode is None:
             await line('quit')
@@ -96,8 +114,9 @@ async def main():
         for encrypted in (False, True):
             for upload in (False, True):
                 await scenario(binary, folder, encrypted, upload)
-    print('PASS partial write: plain/TMME message and upload close damaged connection; '
-          'new session works without replay')
+            await scenario(binary, folder, encrypted, False, automatic=True)
+    print('PASS partial write: plain/TMME distinguish interrupted and queued requests, '
+          'manual and automatic reconnect work without replay')
 
 
 if __name__ == '__main__':

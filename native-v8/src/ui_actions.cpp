@@ -162,11 +162,23 @@ void Window::activate(const Row &chosen) {
         update();
         return;
     }
+    // Move the frozen selection out before dismissing the menu. An incoming
+    // message may already have moved (or evicted) the original chat row.
+    const bool messagePopup = view().context == "chat-menu" || view().context == "history-menu";
+    const bool videoChoice = view().context == "video-choice" &&
+                             (action == "video" || action == "video-browser");
+    std::vector<MessageRecord> selection;
+    if (messagePopup || videoChoice)
+        selection.swap(view().messages);
     if (view().kind == View::Popup) {
         stack_.pop_back();
         syncSystemMenu();
-    }
-    if (activateMedia(r))
+    } else if (videoChoice)
+        back();
+    const MessageRecord *source = messagePopup || videoChoice
+                                      ? (selection.empty() ? 0 : &selection.front())
+                                      : selectedMessage();
+    if (activateMedia(r, source))
         return;
     if (action == "home") {
         home();
@@ -320,7 +332,7 @@ void Window::activate(const Row &chosen) {
         return;
     }
     if (action == "message-text" || action == "copy-message" || action == "quote-select") {
-        const MessageRecord *m = selectedMessage();
+        const MessageRecord *m = source;
         if (!m)
             return;
         if (action == "message-text")
@@ -352,7 +364,7 @@ void Window::activate(const Row &chosen) {
         return;
     }
     if (action == "discussion") {
-        const MessageRecord *m = selectedMessage();
+        const MessageRecord *m = source;
         Command c(Command::Discussion);
         c.uin = id;
         c.requestId = client_.nextRequestId();

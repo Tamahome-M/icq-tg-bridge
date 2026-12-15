@@ -198,7 +198,7 @@ class VoiceCapture {
     unsigned error_, frames_;
 };
 CaptureController::CaptureController(QObject *p)
-    : QObject(p), window_(0), dialog_(0), videoUi_(0), coverFailed_(false), busy_(false),
+    : QObject(p), window_(0), dialog_(0), videoUi_(0), coverFailed_(false), originalOrientation_(false), busy_(false),
       cancelled_(false), cameraLibrary_(0),
       cameraEngineLibrary_(0), globalModel_(0), recorderVtable_(0), setVideoLength_(0),
       voice_(0), size_("480x640"), encoding_("jpeg"), voiceBitrate_(6700),
@@ -269,6 +269,7 @@ void CaptureController::capturePhoto(const QString &path) {
 }
 void CaptureController::recordVideo(const QString &path, int seconds, bool useCover, bool compact) {
     coverStatus_ = QString::null;
+    originalOrientation_ = false;
     camera(path, true, seconds, useCover, compact);
 }
 bool CaptureController::setCoverClosed(bool closed) {
@@ -488,7 +489,8 @@ void CaptureController::camera(const QString &path, bool video, int seconds, boo
     // Persist it before DestroyCameraDlg releases its QByteArray/temp file.
     const QString staged = path + ".captured";
     bool ownsStaged = result == QDialog::Accepted && !cancelled_ && reserve(staged);
-    bool ok = ownsStaged && saveCameraResult(dialog_, staged);
+    CameraVideoInfo info;
+    bool ok = ownsStaged && saveCameraResult(dialog_, staged, video ? &info : 0, rotate);
     std::fprintf(stderr, "Camera %s: result saved %d, closing native dialog\n",
                  video ? "video" : "photo", ok ? 1 : 0);
     QDialog *completed = dialog_;
@@ -496,19 +498,16 @@ void CaptureController::camera(const QString &path, bool video, int seconds, boo
     fn<void (*)(void *)>(dlsym(cameraLibrary_, "DestroyCameraDlg"))(completed);
     std::fprintf(stderr, "Camera %s: native dialog destroyed\n", video ? "video" : "photo");
     videoSeconds_ = 0;
-    bool rotationFailed = false;
     if (ok && video) {
-        unsigned w, h;
-        bool oriented = orientCapturedVideo(staged.local8Bit().data(), rotate, w, h);
+        const unsigned w = info.width, h = info.height;
+        originalOrientation_ = rotate && !info.orientationKnown;
         QString stamp;
-        stamp.sprintf("3GP %ux%u  rot=%s", w, h, rotate ? (oriented ? "180" : "error") : "0");
+        stamp.sprintf("3GP %ux%u  rot=%s", w, h, rotate ? (info.orientationKnown ? "180" : "original") : "0");
         if (w != (compact ? 320u : 352u) || h != (compact ? 240u : 288u))
             stamp += compact ? "  req=320x240" : "  req=352x288";
         if (coverStatus_.isEmpty())
             coverStatus_ = QString::fromUtf8("Камера V8");
         coverStatus_ += "  " + stamp;
-        rotationFailed = rotate && !oriented;
-        ok = !rotationFailed;
     }
     if (ok)
         ok = ::rename(staged.local8Bit().data(), path.local8Bit().data()) == 0;
@@ -534,8 +533,6 @@ void CaptureController::camera(const QString &path, bool video, int seconds, boo
         unlink(path.local8Bit().data());
         if (coverFailed_)
             emit error(coverError);
-        else if (rotationFailed)
-            emit error(QString::fromUtf8("Не удалось повернуть видео. Откройте крышку"));
         else if (!cancelled_ && result == QDialog::Accepted)
             emit error(QString::fromUtf8("Камера не сохранила файл"));
         else
@@ -555,7 +552,8 @@ QString CaptureController::cameraFileName(QDialog *dialog) const {
         fn<const QString *(*)(void *)>(dlsym(cameraLibrary_, "GetCameraFileName"))(dialog);
     return actual ? *actual : QString::null;
 }
-bool CaptureController::saveCameraResult(QDialog *dialog, const QString &destination) const {
+bool CaptureController::saveCameraResult(QDialog *dialog, const QString &destination,
+                                        CameraVideoInfo *video, bool rotate) const {
     // GetCameraData -> CAM_UI_Dlg::data returns const QByteArray& (dialog+384),
     // not a char buffer or a by-value QByteArray with a hidden return argument.
     const QByteArray *data =
@@ -565,6 +563,17 @@ bool CaptureController::saveCameraResult(QDialog *dialog, const QString &destina
         std::fprintf(stderr, "Camera result: %u bytes from native buffer\n", size);
         if (size > 4 * 1024 * 1024)
             return false;
+        if (video) {
+            FILE *source = fmemopen(data->data(), size, "rb");
+            if (source) {
+                bool ok = saveCameraVideo(source, size, destination.local8Bit().data(), rotate, *video);
+                std::fclose(source);
+                if (ok)
+                    return true;
+            }
+            // The immutable camera result is still available for a plain save.
+            video->orientationKnown = false;
+        }
         FILE *out = std::fopen(destination.local8Bit().data(), "wb");
         if (!out)
             return false;
@@ -576,6 +585,21 @@ bool CaptureController::saveCameraResult(QDialog *dialog, const QString &destina
     const QString recorded = cameraFileName(dialog);
     std::fprintf(stderr, "Camera result: empty native buffer, filename %s\n",
                  recorded.isEmpty() ? "empty" : "present");
-    return !recorded.isEmpty() && copyFile(recorded, destination);
+    if (recorded.isEmpty())
+        return false;
+    if (video) {
+        FILE *source = std::fopen(recorded.local8Bit().data(), "rb");
+        if (!source)
+            return false;
+        struct stat st;
+        bool ok = !fstat(fileno(source), &st) && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                  st.st_size <= 16 * 1024 * 1024 &&
+                  saveCameraVideo(source, st.st_size, destination.local8Bit().data(), rotate, *video);
+        std::fclose(source);
+        if (ok)
+            return true;
+        video->orientationKnown = false;
+    }
+    return copyFile(recorded, destination);
 }
 } // namespace tmm
