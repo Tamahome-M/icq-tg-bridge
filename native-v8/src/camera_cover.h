@@ -1,6 +1,7 @@
 #ifndef TMM_NATIVE_CAMERA_COVER_H
 #define TMM_NATIVE_CAMERA_COVER_H
 #include "camera_panel.h"
+#include "camera_crop.h"
 #include <qobject.h>
 #include <qdatetime.h>
 #include <qpixmap.h>
@@ -47,6 +48,7 @@ class CameraCover : public QObject {
     QObject *client_;
     unsigned long share_[9];
     QPixmap shared_, frame_;
+    CameraCrop crop_;
     QByteArray rows_;
     CameraPanel panel_;
     bool constructed_, created_, ready_, waiting_, shown_, lost_;
@@ -55,7 +57,7 @@ class CameraCover : public QObject {
     bool checkedIndicators_, indicators_;
     const char *source_, *cliState_, *failure_;
     int width_, height_, format_, previewWidth_, previewHeight_;
-    int limit_, lastPress_, lastSend_, lastAck_;
+    int limit_, lastPress_, lastSend_, lastAck_, missingModelSince_;
     int controlsSecond_, misses_, retries_;
     QTime session_, elapsed_, panelTime_, lastFrame_;
 };

@@ -272,7 +272,57 @@ void checkRange(const QPixmap &picture, int x0, int y0, int side, int marker, bo
         }
     }
 }
+// A centered crop of an even-width YUV422 frame can start on the second
+// pixel of a chroma pair. Give every pair different U and V values.
+void croppedYuvTest() {
+    tmm::CameraCover cover(30);
+    assert(cover.prepareFrame() && cover.frame_.depth() == 24);
+    const int w = 18, h = 11, yPitch = 24, uvPitch = 13;
+    unsigned char yPixels[yPitch * h], uPixels[uvPitch * h], vPixels[uvPitch * h];
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x)
+            yPixels[y * yPitch + x] = 110 + y;
+        for (int x = 0; x < w / 2; ++x) {
+            uPixels[y * uvPitch + x] = 94 + x * 7;
+            vPixels[y * uvPitch + x] = 158 - x * 5;
+        }
+    }
+    struct PlaneData { unsigned char *data; int length, stride, width, height; };
+    PlaneData planes[] = {{yPixels, sizeof(yPixels), yPitch, w, h},
+                          {uPixels, sizeof(uPixels), uvPitch, w / 2, h},
+                          {vPixels, sizeof(vPixels), uvPitch, w / 2, h}};
+    unsigned long image[52] = {0};
+    const int fmt = 0xce;
+    unsigned char *fields = reinterpret_cast<unsigned char *>(image);
+    fields[12] = 1;
+    memcpy(fields + 0x28, &w, 4);
+    memcpy(fields + 0x2c, &h, 4);
+    memcpy(fields + 0x30, &fmt, 4);
+    for (int i = 0; i < 3; ++i) {
+        PlaneData *p = &planes[i];
+        memcpy(fields + 0xbc + 4 * i, &p, 4);
+    }
+    assert(cover.copyImage(image));
+    // 11 luma and six samples from each chroma plane, for 11 source rows.
+    assert(cover.rows_.size() == 11 * (11 + 2 * 6));
+    for (int y = 0; y < 216; ++y) {
+        const unsigned char *dst = cover.frame_.scanLine(52 + y) + 3 * 12;
+        const int sy = (2 * y + 1) * h / 432;
+        for (int x = 0; x < 216; ++x, dst += 3) {
+            const int sx = 3 + h - 1 - (2 * x + 1) * h / 432;
+            const int luma = 298 * (yPixels[sy * yPitch + sx] - 16) + 128;
+            const int u = uPixels[sy * uvPitch + sx / 2] - 128;
+            const int v = vPixels[sy * uvPitch + sx / 2] - 128;
+            const unsigned r = (luma + 409 * v) >> 10;
+            const unsigned g = (luma - 100 * u - 208 * v) >> 10;
+            const unsigned b = (luma + 516 * u) >> 10;
+            const unsigned expected = 0xfc0000 | (r << 12) | (g << 6) | b;
+            assert(unsigned(dst[0] | dst[1] << 8 | dst[2] << 16) == expected);
+        }
+    }
+}
 void pixmapRangeTest(void *lib, void *vf) {
+    croppedYuvTest();
     tmm::CameraCover cover(30);
     assert(cover.load(lib));
     Action begin = symbol<Action>(lib, "_ZN3CLI17BaseFeatureClient12sessionBeganEv");
@@ -656,12 +706,23 @@ void coverTest(void *lib, void **modelTable) {
     receive(cover.client_, 25, 0);
     key(view, KEYCODE_SIDE_SELECT, true, true);
     assert(ui.pollCover() && ui.recording());
+    // Stop is valid even with an old ACK while the firmware switches buffers.
+    cover.lastAck_ -= 5100;
+    memset(model.bytes + 0x1ac, 0, 4);
     key(view, KEYCODE_SIDE_SELECT, true);
     key(view, KEYCODE_SIDE_SELECT, false);
+    memset(model.bytes, 0, 4);
+    assert(ui.pollCover() && view.stops == 0);
+    memcpy(model.bytes, &head, sizeof(head));
     assert(ui.pollCover() && !ui.recording() && view.stops == 1);
+    memcpy(model.bytes + 0x1ac, &ptr, 4);
     assert(ui.startedClosed());
+    cover.lastAck_ = -5100;
+    setState(2); // The native slot can return before the recorder changes state.
+    assert(ui.pollCover() && view.stops == 1);
+    setState(0); // Result view is still queued.
     receive(cover.client_, 20, 0);
-    assert(ui.pollCover() && view.presses == 1);
+    assert(ui.pollCover() && view.presses == 1 && view.stops == 1);
     VideoPreview saved(&dialog);
     saved.show();
     drain();
@@ -939,6 +1000,41 @@ int main(int argc, char **argv) {
         memcpy(reinterpret_cast<char *>(&dialog) + 264, &frame, 4);
     }
     coverTest(library, modelTable);
+    for (int busySurface = 0; busySurface < 2; ++busySurface) {
+        FixtureDialog dialog;
+        VideoView view(&dialog);
+        dialog.show();
+        view.show();
+        tmm::CameraUiV8 ui(&dialog, library, true);
+        enableFixture(ui, modelTable);
+        memcpy(&ui.dialogVtable_, &dialog, sizeof(void *));
+        void *frame[2] = {0, &view};
+        void *pointer = frame;
+        memcpy(reinterpret_cast<char *>(&dialog) + 264, &pointer, sizeof(pointer));
+        ui.cover_ = new tmm::CameraCover(30);
+        assert(ui.cover_->load(library));
+        tmm::CameraCover other(30);
+        UTIL_SetFlipStatus(SYSTEM_FLIP_CLOSE);
+        if (busySurface)
+            assert(other.load(library) && other.open());
+        setState(2);
+        assert(ui.setCoverClosed(true));
+        if (!busySurface) {
+            ui.cover_->lastAck_ = -5100;
+            assert(ui.pollCover());
+        }
+        assert(view.stops == 1 && !ui.recording());
+        key(view, KEYCODE_SIDE_SELECT, true);
+        assert(ui.pollCover() && view.stops == 1 && view.presses == 0);
+        unsigned previous = accepted;
+        VideoPreview saved(&dialog);
+        saved.show();
+        drain();
+        assert(dialog.result() == QDialog::Accepted && accepted == previous + 1);
+        ui.detach();
+        memset(reinterpret_cast<char *>(&dialog) + 264, 0, sizeof(pointer));
+    }
+    UTIL_SetFlipStatus(SYSTEM_FLIP_OPEN);
     fprintf(stderr,
             "CAMERA UI PASS: real native stop metadata, scoped Fire/5 start and Fire/5/RSK stop, "
             "repeat "

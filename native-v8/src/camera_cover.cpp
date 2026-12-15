@@ -8,7 +8,7 @@
 
 namespace tmm {
 namespace {
-const int Width = 240, Height = 320, Side = 216;
+const int Width = 240, Height = 320, Side = CameraCrop::Side;
 const int Left = (Width - Side) / 2, Top = (Height - Side) / 2;
 enum CameraCommand { Metadata = 2, Frame = 3, Remaining = 5, Quit = 6, SelfTimer = 7,
                      Overlay = 8, Shutter = 20, Closed = 22, Painted = 25 };
@@ -56,7 +56,7 @@ CameraCover::CameraCover(int seconds)
       checkedIndicators_(false), indicators_(false),
       source_("-"), cliState_("-"), failure_(0), width_(0), height_(0), format_(0),
       previewWidth_(0), previewHeight_(0),
-      limit_(seconds), lastPress_(0), lastSend_(0), lastAck_(0),
+      limit_(seconds), lastPress_(0), lastSend_(0), lastAck_(0), missingModelSince_(-1),
       controlsSecond_(-2), misses_(0), retries_(0) {}
 CameraCover::~CameraCover() {
     close();
@@ -151,6 +151,7 @@ bool CameraCover::open() {
     lastPress_ = -700;
     lastSend_ = -500;
     lastAck_ = 0;
+    missingModelSince_ = -1;
     std::fprintf(stderr, "Camera: opening CLI session\n");
     api_->begin(client_);
     return true;
@@ -224,8 +225,13 @@ void CameraCover::message(int code, int) {
     }
 }
 void CameraCover::press() {
-    if (active() && shown_ && !lost_ && !stopping_ && !starting_ &&
-        session_.elapsed() - lastAck_ < 1200 && session_.elapsed() - lastPress_ >= 700)
+    if (!active() || lost_ || stopping_ || starting_)
+        return;
+    const int now = session_.elapsed();
+    // Require a visible preview to start. A recorder already running must
+    // still accept Stop if the camera withdraws its preview buffer.
+    if (now - lastPress_ >= 700 &&
+        (recording_ || (shown_ && now - lastAck_ < 1200)))
         pending_ = true;
 }
 bool CameraCover::takeShutter() {
@@ -272,7 +278,8 @@ bool CameraCover::tick(void *model, bool recording) {
         // Losing sight of GlobalModel for a tick is not a recorder stop.
         // Do not restart the counter or dispatch a key to an unknown view.
         recording = recording_;
-        pending_ = false;
+        if (!recording_)
+            pending_ = false;
     }
     if (recording != recording_)
         pending_ = false;
@@ -297,9 +304,21 @@ bool CameraCover::tick(void *model, bool recording) {
     }
     const bool closed = active();
     int now = closed ? session_.elapsed() : 0;
+    if (model)
+        missingModelSince_ = -1;
+    if (closed && recording && pending_ && model && !lost_)
+        return true; // Dispatch Stop before reading or retrying an LCD frame.
     if (closed && starting_ && now - lastPress_ > 5000)
         return fail("Запись не началась");
     if (closed && now - lastAck_ > (lost_ ? 500 : 5000)) {
+        // The firmware briefly withdraws GlobalModel during transitions.
+        // Allow it to return so a known recording can be finalized safely.
+        if (recording && !model) {
+            if (missingModelSince_ < 0)
+                missingModelSince_ = now;
+            if (now - missingModelSince_ < 1200)
+                return true;
+        }
         if (lost_)
             return fail("Экран закрыт системой");
         if (!ready_)
@@ -333,7 +352,8 @@ bool CameraCover::tick(void *model, bool recording) {
         // The recorder can briefly withdraw the VF while switching buffers.
         // Keep the previous picture and its real ACK, never extend its lifetime.
         ++misses_;
-        pending_ = false;
+        if (!recording)
+            pending_ = false;
         if (lastFrame_.elapsed() < 1200)
             return true;
     }
@@ -351,7 +371,9 @@ bool CameraCover::tick(void *model, bool recording) {
         std::fprintf(stderr, "Camera: CLI icons=%d\n", int(indicators_));
     }
     if (!copied) {
-        shown_ = pending_ = false;
+        shown_ = false;
+        if (!recording)
+            pending_ = false;
         cliState_ = "waiting";
     } else if (!shown_)
         cliState_ = "sent";
@@ -396,20 +418,15 @@ bool CameraCover::updateSurface(bool controlsChanged) {
 }
 
 namespace {
-// Center-crop a square from the unscaled preview. Only the cover is mirrored.
-struct Crop {
-    int x[Side], y[Side];
-    Crop(int w, int h, bool closed) {
-        int n = w < h ? w : h;
-        for (int i = 0; i < Side; ++i) {
-            int k = (2 * i + 1) * n / (2 * Side);
-            // Rotate only the camera pixels when folded. The shell keeps
-            // the text, timer and softkey labels upright on the outer LCD.
-            x[i] = (w - n) / 2 + (closed ? k : n - 1 - k);
-            y[i] = (h - n) / 2 + (closed ? n - 1 - k : k);
-        }
-    }
-};
+// An enlarged preview can repeat a source scanline. Reuse its rendered pixels,
+// including any RGB/YUV conversion, without touching captions or side margins.
+bool repeatRow(const CameraCrop &crop, QPixmap &frame, int y, int bytes) {
+    if (!y || crop.outputRow[y] != crop.outputRow[y - 1])
+        return false;
+    std::memcpy(frame.scanLine(Top + y) + Left * bytes,
+                frame.scanLine(Top + y - 1) + Left * bytes, Side * bytes);
+    return true;
+}
 } // namespace
 
 // grabBufferR holds the native viewfinder lock. Keep it only for the
@@ -427,7 +444,7 @@ struct CameraCover::FrameRead {
     }
 };
 unsigned char *CameraCover::reserveRows(int stride) {
-    unsigned bytes = Side * stride;
+    unsigned bytes = crop_.rows * stride;
     if (rows_.size() < bytes && !rows_.resize(bytes))
         return 0;
     return reinterpret_cast<unsigned char *>(rows_.data());
@@ -463,18 +480,20 @@ bool CameraCover::copyPixmap(FrameRead &read) {
         columnBytes > unsigned(source->width() * bytes - rowBytes) ||
         field<int>(image, 0x58) < (height_ - 1) * pitch + rowBytes)
         return false;
-    const Crop crop(width_, height_, active());
-    unsigned char *rows = reserveRows(rowBytes);
+    crop_.set(width_, height_, active());
+    const int stride = crop_.span * bytes;
+    unsigned char *rows = reserveRows(stride);
     if (!rows)
         return false;
-    for (int y = 0; y < Side; ++y)
-        std::memcpy(rows + y * rowBytes, data + crop.y[y] * pitch, rowBytes);
+    crop_.snapshot(data + crop_.left * bytes, pitch, stride, rows, stride);
     read.unlock();
     for (int y = 0; y < Side; ++y) {
-        const unsigned char *row = rows + y * rowBytes;
+        if (repeatRow(crop_, frame_, y, bytes))
+            continue;
+        const unsigned char *row = rows + crop_.outputRow[y] * stride;
         unsigned char *out = frame_.scanLine(Top + y) + Left * bytes;
         for (int x = 0; x < Side; ++x) {
-            const unsigned char *pixel = row + bytes * crop.x[x];
+            const unsigned char *pixel = row + bytes * crop_.x[x];
             *out++ = pixel[0];
             *out++ = pixel[1];
             if (bytes == 3)
@@ -504,7 +523,7 @@ bool CameraCover::copyImage(void *image, FrameRead *read) {
     format_ = field<int>(image, 0x30);
     if (!dimensions(w, h))
         return false;
-    const Crop crop(w, h, active());
+    crop_.set(w, h, active());
     const bool rgb18 = frame_.depth() == 24;
     // For the RGB LCD layer, OverlayVF::initVFBufferImage selects 0x6b
     // internally, but passes 0x6a to setImage. The origin includes the
@@ -515,18 +534,20 @@ bool CameraCover::copyImage(void *image, FrameRead *read) {
         const unsigned char *data = field<const unsigned char *>(image, 0x54);
         if (!data || stride < w * 3 || stride > 2048 || length < (h - 1) * stride + w * 3)
             return false;
-        unsigned char *rows = reserveRows(w * 3);
+        const int rowBytes = crop_.span * 3;
+        unsigned char *rows = reserveRows(rowBytes);
         if (!rows)
             return false;
-        for (int y = 0; y < Side; ++y)
-            std::memcpy(rows + y * w * 3, data + crop.y[y] * stride, w * 3);
+        crop_.snapshot(data + crop_.left * 3, stride, rowBytes, rows, rowBytes);
         if (read)
             read->unlock();
         for (int y = 0; y < Side; ++y) {
-            const unsigned char *row = rows + y * w * 3;
+            if (repeatRow(crop_, frame_, y, rgb18 ? 3 : 2))
+                continue;
+            const unsigned char *row = rows + crop_.outputRow[y] * rowBytes;
             unsigned char *out = frame_.scanLine(Top + y) + Left * (rgb18 ? 3 : 2);
             for (int x = 0; x < Side; ++x) {
-                const unsigned char *pixel = row + crop.x[x] * 3;
+                const unsigned char *pixel = row + crop_.x[x] * 3;
                 if (rgb18) {
                     *out++ = pixel[0];
                     *out++ = pixel[1];
@@ -553,26 +574,30 @@ bool CameraCover::copyImage(void *image, FrameRead *read) {
         if (!planes[i].valid(i ? w / 2 : w, h))
             return false;
     }
-    unsigned char *rows = reserveRows(w * 2);
+    // Chroma pairs are relative to the original image, even when the
+    // first luma pixel of the crop is the second pixel of its pair.
+    const int chroma = crop_.chromaWidth(), phase = crop_.left & 1;
+    const int pitch = crop_.span + 2 * chroma;
+    unsigned char *rows = reserveRows(pitch);
     if (!rows)
         return false;
-    unsigned char *dst = rows;
-    for (int y = 0; y < Side; ++y) {
-        for (int p = 0; p < 3; ++p) {
-            std::memcpy(dst, planes[p].data + crop.y[y] * planes[p].stride, planes[p].width);
-            dst += planes[p].width;
-        }
-    }
+    crop_.snapshot(planes[0].data + crop_.left, planes[0].stride, crop_.span, rows, pitch);
+    for (int p = 1; p < 3; ++p)
+        crop_.snapshot(planes[p].data + crop_.left / 2, planes[p].stride, chroma,
+                       rows + crop_.span + (p - 1) * chroma, pitch);
     if (read)
         read->unlock();
     for (int y = 0; y < Side; ++y) {
-        const unsigned char *line = rows + y * w * 2;
-        const unsigned char *row[3] = {line, line + w, line + w + w / 2};
+        if (repeatRow(crop_, frame_, y, rgb18 ? 3 : 2))
+            continue;
+        const unsigned char *line = rows + crop_.outputRow[y] * pitch;
+        const unsigned char *row[3] = {line, line + crop_.span, line + crop_.span + chroma};
         unsigned char *out = frame_.scanLine(Top + y) + Left * (rgb18 ? 3 : 2);
         for (int x = 0; x < Side; ++x) {
-            int sx = crop.x[x];
+            int sx = crop_.x[x];
             int luma = 298 * (row[0][sx] - 16) + 128;
-            int u = row[1][sx / 2] - 128, v = row[2][sx / 2] - 128;
+            const int pair = (sx + phase) / 2;
+            int u = row[1][pair] - 128, v = row[2][pair] - 128;
             int red = clip((luma + 409 * v) >> 8);
             int green = clip((luma - 100 * u - 208 * v) >> 8);
             int blue = clip((luma + 516 * u) >> 8);

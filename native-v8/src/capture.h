@@ -49,6 +49,9 @@ class CaptureController : public QObject {
     bool coverFailed_;
     bool busy_, cancelled_;
     void *cameraLibrary_, *cameraEngineLibrary_;
+    void *(*globalModel_)(void *);
+    void **recorderVtable_;
+    int (*setVideoLength_)(void *, int);
     VoiceCapture *voice_;
     QTimer timer_;
     QString destination_, size_, encoding_, coverStatus_;

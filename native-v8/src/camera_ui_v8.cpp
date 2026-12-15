@@ -49,7 +49,7 @@ CameraUiV8::CameraUiV8(QDialog *dialog, void *library, bool video)
     : QObject(0), dialog_(dialog), video_(video), valid_(false), sendingKey_(false),
       finishing_(false), timer_(0), heldKey_(0), done_(0), cancel_(0), model_(0), modelVtable_(0),
       dialogVtable_(0), videoVtable_(0), originalMode_(-1), requestedMode_(-1), cover_(0),
-      redirectedFlip_(false), startedClosed_(false) {
+      redirectedFlip_(false), startedClosed_(false), savingVideo_(false) {
     if (!dialog || !library || sizeof(void *) != 4)
         return;
     void *create = dlsym(library, "CreateCameraDlg"),
@@ -185,8 +185,8 @@ bool CameraUiV8::setCoverClosed(bool closed) {
     heldKey_ = 0;
     if (!closed)
         cover_->close();
-    else if (!finishing_ && !pendingInsert_)
-        return cover_->open();
+    else if (!finishing_ && !pendingInsert_ && !savingVideo_)
+        return cover_->open() || (recording() && stopCoverRecording(viewfinder(dialog_)));
     return true;
 }
 bool CameraUiV8::coverActive() const {
@@ -196,11 +196,27 @@ QString CameraUiV8::coverStatus() const {
     return cover_ ? cover_->status() : QString::fromUtf8("Камера V8  ABI");
 }
 QString CameraUiV8::coverFailure() const {
+    if (savingVideo_)
+        return uiText("Камера не завершила запись");
     return cover_ ? cover_->failure() : uiText("Нет поддержки экрана V8");
+}
+bool CameraUiV8::stopCoverRecording(QWidget *target) {
+    // A delayed result view or a stale LCD ACK must not dispatch Stop twice
+    // or cancel the native recorder while it writes the final 3GP headers.
+    if (savingVideo_)
+        return true;
+    savingVideo_ = true;
+    videoStopTime_.start();
+    if (invoke(target, "capturePauseLimitedTimeSlot()"))
+        return true;
+    savingVideo_ = false;
+    return false;
 }
 bool CameraUiV8::pollCover() {
     if (!cover_ || !dialog_ || finishing_ || pendingInsert_ || sendingKey_)
         return true;
+    if (savingVideo_)
+        return videoStopTime_.elapsed() < 10000;
     if (!coverActive() && (!dialog_->isVisible() ||
                            (qApp->activeModalWidget() && qApp->activeModalWidget() != dialog_))) {
         cover_->close();
@@ -208,15 +224,16 @@ bool CameraUiV8::pollCover() {
     }
     void *model = cameraModel();
     const bool hidden = cover_->outerOnly();
-    if (!cover_->tick(model, isRecording(model)))
-        return false;
+    const bool running = isRecording(model);
+    if (!cover_->tick(model, running))
+        return running && stopCoverRecording(viewfinder(dialog_));
     if (innerFinder_ && hidden != cover_->outerOnly())
         innerFinder_->update();
-    if (cover_->takeShutter()) {
+    if (model && cover_->takeShutter()) {
         QWidget *target = viewfinder(dialog_);
         if (!target)
             return false;
-        shoot(target);
+        return shoot(target, running);
     }
     return true;
 }
@@ -356,6 +373,9 @@ bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
         return false;
     QKeyEvent *key = static_cast<QKeyEvent *>(event);
     const int code = key->key();
+    if (savingVideo_ && (fire(code) || code == KEYCODE_SIDE_SELECT ||
+                                     code == KEYCODE_IMAGING || code == KEYCODE_RSK))
+        return true;
     if (coverActive()) {
         if (code == KEYCODE_SIDE_SELECT || code == KEYCODE_IMAGING) {
             if (event->type() == QEvent::KeyPress && !key->isAutoRepeat())
@@ -393,21 +413,21 @@ bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
     if (!target)
         return false;
     heldKey_ = code;
-    shoot(target);
+    shoot(target, video_ && recording());
     return true;
 }
-void CameraUiV8::shoot(QWidget *target) {
-    if (video_ && recording()) {
+bool CameraUiV8::shoot(QWidget *target, bool stop) {
+    if (stop) {
         // The stock center key pauses. This native slot instead stops and
         // finalizes the clip, exactly like Java's second Fire/5 action.
-        invoke(target, "capturePauseLimitedTimeSlot()");
+        return cover_ ? stopCoverRecording(target) : invoke(target, "capturePauseLimitedTimeSlot()");
     } else {
         if (video_) {
             // The dialog can reload its own saved selection during Show.
             if (requestedMode_ >= 0) {
                 char *mode = videoMode();
                 if (!mode)
-                    return;
+                    return false;
                 std::memcpy(mode, &requestedMode_, sizeof(requestedMode_));
             }
             startedClosed_ = coverActive();
@@ -418,6 +438,7 @@ void CameraUiV8::shoot(QWidget *target) {
         QApplication::sendEvent(target, &press);
         QApplication::sendEvent(target, &release);
         sendingKey_ = false;
+        return true;
     }
 }
 } // namespace tmm

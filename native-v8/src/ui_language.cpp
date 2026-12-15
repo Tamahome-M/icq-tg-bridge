@@ -23,6 +23,7 @@ static const char *translations[][2] = {
     {"Экран не подтвердил кадр", "No display reply"},
     {"Экран закрыт системой", "Display dismissed"},
     {"Запись не началась", "Recording did not start"},
+    {"Камера не завершила запись", "Camera did not finish saving the recording"},
     {"Нет видоискателя", "Viewfinder unavailable"},
     {"Поиск сервера", "Resolving server"},
     {"Соединение", "Connecting"},
