@@ -127,6 +127,7 @@ static const char *translations[][2] = {
     {"Сеть", "Network"},
     {"Сервер", "Server"},
     {"Порт", "Port"},
+    {"Игнорировать адрес BOS", "Ignore BOS address"},
     {"Пароль", "Password"},
     {"Общий ключ PSK", "Shared PSK"},
     {"Шифрование", "Encryption"},

@@ -33,7 +33,7 @@ struct ClientConfig {
     unsigned port, pingSeconds, missedPings, reconnectSeconds, reconnectAttempts, networkMask,
         maxMediaBytes;
     uint32_t status;
-    bool encryption, startupDns, autoReconnect, md5Login;
+    bool encryption, startupDns, autoReconnect, md5Login, ignoreBos;
     std::map<unsigned, unsigned> media;
     std::vector<uint32_t> quietChats;
     ClientConfig()
@@ -41,7 +41,7 @@ struct ClientConfig {
           ssiEncoding("CP1251"), network("auto"), port(5190), pingSeconds(110), missedPings(3),
           reconnectSeconds(30), reconnectAttempts(0), networkMask(7),
           maxMediaBytes(5 * 1024 * 1024), status(0), encryption(false), startupDns(false),
-          autoReconnect(true), md5Login(true) {}
+          autoReconnect(true), md5Login(true), ignoreBos(false) {}
 };
 struct Command {
     enum Type {

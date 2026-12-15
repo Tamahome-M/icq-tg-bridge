@@ -12,6 +12,7 @@ static const SettingField fields[] = {
     {"account", "password", "Пароль", "", "", 64, true},
     {"network", "host", "Имя сервера", "", "", 512, false},
     {"network", "port", "Порт", "5190", "", 65535, false},
+    {"network", "ignore_bos", "Игнорировать адрес BOS", "0", "0=Нет|1=Да", 0, false},
     {"network", "startup_dns", "DNS при запуске", "0", "0=Выкл|1=Вкл", 0, false},
     {"network", "dns_server", "DNS-сервер", "1.1.1.1", "", 15, false},
     // Java's VM owns these two settings outside the MIDlet. A native client
@@ -170,7 +171,8 @@ bool settingIsToggle(const std::string &key) {
                           "cp1251",       "initial_caps", "show_receipts", "save_history",
                           "show_icons",   "show_sender",  "show_time",     "show_newlines",
                           "show_smileys", "full_editor",  "manual_light",  "telegram_on",
-                          "max_on",       "express_on",   "ticker",        "circle_cover"};
+                          "max_on",       "express_on",   "ticker",        "circle_cover",
+                          "ignore_bos"};
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
         if (key == keys[i])
             return true;
@@ -427,7 +429,7 @@ bool validateNetworkSettings(const Settings &s, std::string &error) {
         return false;
     }
     const char *keys[] = {"host",       "port", "network",    "network_profile",
-                          "encryption", "psk",  "startup_dns"};
+                          "encryption", "psk",  "startup_dns", "ignore_bos"};
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
         if (!validateSetting(*settingField(keys[i]), settingValue(s, keys[i]), error))
             return false;
@@ -499,6 +501,7 @@ ClientConfig clientSettings(const Settings &s, const std::string &cache,
     ClientConfig c;
     c.host = settingValue(s, "host");
     c.port = settingNumber(s, "port");
+    c.ignoreBos = settingFlag(s, "ignore_bos");
     c.uin = settingValue(s, "uin");
     c.password = settingValue(s, "password");
     c.psk = settingValue(s, "psk");

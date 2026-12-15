@@ -345,6 +345,50 @@ async def negative_cases(executable, folder):
     finally: await server.stop();store.close()
 
 
+async def bos_redirect(executable, folder):
+    for ignore, encrypted, md5 in ((False, False, True), (True, True, True), (True, False, False)):
+        cfg = Config(oscar_host='127.0.0.1', oscar_port=0, oscar_uin='12345',
+                     oscar_password='test', oscar_psk='1234')
+        store = Storage(':memory:')
+        async def outgoing(*_): return 1
+        server = OscarServer(cfg, store, outgoing, store.contacts, lambda _: C.STATUS_ONLINE)
+        redirected = asyncio.Event()
+
+        async def bos(reader, writer):
+            redirected.set()
+            await server._accept(reader, writer)
+
+        await server.start()
+        cfg.oscar_port = server._server.sockets[0].getsockname()[1]
+        listener = await asyncio.start_server(bos, '127.0.0.1', 0)
+        cfg.bos_port = listener.sockets[0].getsockname()[1]
+        cfg.bos_host = '127.0.0.2' if ignore else '127.0.0.1'
+        env = dict(os.environ)
+        if ignore:
+            env['TMM_TEST_IGNORE_BOS'] = '1'
+        process = await asyncio.create_subprocess_exec(
+            *executable, str(cfg.oscar_port), str(int(encrypted)), str(int(md5)), str(folder),
+            env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        try:
+            phone = Phone(process)
+            event = await phone.wait(lambda e: e.get('type') == 12 or
+                                     (e.get('type') == 0 and e.get('state') == 2))
+            assert event['type'] == 0 and server.session is not None, event
+            assert redirected.is_set() == (not ignore)
+            assert bool(server.session.encrypted) == encrypted
+        finally:
+            if process.returncode is None:
+                process.stdin.write(b'quit\n')
+                await process.stdin.drain()
+                await asyncio.wait_for(process.wait(), 5)
+            listener.close()
+            await server.stop()
+            await listener.wait_closed()
+            store.close()
+    print('PASS native BOS redirect, configured host and port override, TMME and legacy login')
+
+
 async def password_cases(executable, folder):
     cases = [
         ('12345678901234567890', '12345678901234567890', True),
@@ -392,6 +436,7 @@ async def main():
         for encrypted,md5 in ((False,True),(True,True),(False,False)):
             cache=folder/f'cache-{encrypted}-{md5}';cache.mkdir()
             await scenario(command,cache,encrypted,md5)
+        await bos_redirect(command, folder)
         await password_cases(command, folder)
         if not os.environ.get("TMM_NETWORK_DRIVER"): await negative_cases(command,folder)
 
