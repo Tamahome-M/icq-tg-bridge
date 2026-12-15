@@ -17,6 +17,8 @@
 #include <ZKeyDef.h>
 #include <ZMultiLineEdit.h>
 #include <qapplication.h>
+#include <qcopchannel_qws.h>
+#include <qdatastream.h>
 #include <qpainter.h>
 #include <qpixmap.h>
 #include <qtimer.h>
@@ -32,11 +34,25 @@ static std::vector<tmm::Command> submitted;
 // Exercise the actual platform adapter. Intercept only the final two firmware
 // calls so this test cannot dial a number or write a handset contact.
 static std::string calledNumber;
-static QString openedUrl;
-extern "C" bool __wrap__ZN3tmm8Platform7openUrlERK7QString(tmm::Platform *, const QString &url) {
-    openedUrl = url;
-    return true;
-}
+class LauncherProbe : public QCopChannel {
+  public:
+    QString document;
+    unsigned opens;
+    LauncherProbe() : QCopChannel("/AM/Launcher"), opens(0) {}
+    void receive(const QCString &command, const QByteArray &data) {
+        if (command == "autoOpen") {
+            QDataStream stream(data, IO_ReadOnly);
+            stream >> document;
+            ++opens;
+        }
+    }
+    void drain() {
+        for (unsigned i = 0; i < 20; ++i) {
+            qApp->processEvents();
+            usleep(1000);
+        }
+    }
+};
 static QString savedNumber, savedName;
 static QWidget *savedParent;
 static void observeDial(const char *number) {
@@ -684,9 +700,21 @@ class UiProbe {
         w.activateSelected();
         changed.cookie++;
         w.incoming(changed);
+        LauncherProbe launcher;
+        launcher.drain();
         choose(w, "video-browser");
-        require(openedUrl == QString::fromLatin1(m.url.c_str()),
-                "browser receives the original URL after a direct Fire action and a new message");
+        launcher.drain();
+        require(launcher.opens == 1 && launcher.document == QString::fromLatin1(m.url.c_str()) &&
+                    w.view().kind == View::Chat,
+                "firmware launcher receives the selected URL from the video menu");
+        require(!w.platform_.openUrl("invalid-url") && !w.platform_.openFile("/nonexistent/clip"),
+                "unsupported links and missing files report failure");
+        launcher.drain();
+        require(launcher.opens == 1, "idle and rejected media produce no launcher commands");
+        require(w.platform_.openFile("/work/messages.png"), "registered firmware file handoff");
+        launcher.drain();
+        require(launcher.opens == 2 && launcher.document == "/work/messages.png",
+                "firmware launcher receives the local file path");
         reset(w);
         w.quoteId_.clear();
         chat(w, message(id));
