@@ -136,6 +136,8 @@ async def main():
                 "from PIL import Image\n"
                 "assert sys.stdin.read() == 'draw'\n"
                 "Image.new('RGB', (8, 8), 'red').save('/work/out/drawing.png')\n"
+                "from pathlib import Path\n"
+                "Path('/work/out/files/report.txt').write_bytes(b'report\\r\\n')\n"
                 """print('{"type":"item.completed","item":{"type":"agent_message","text":"Drawn"}}')\n"""
                 """print('{"type":"turn.completed"}')\n""")
             model.chmod(0o700)
@@ -143,10 +145,12 @@ async def main():
             assert await bot.ask("draw") == "Drawn"
             [(number, name)] = bot.take_images()
             assert name == "drawing.png" and bot.photo_bytes(number).startswith(b"\x89PNG\r\n\x1a\n")
+            document, = bot.take_files()
+            assert document.name == "report.txt" and bot.file_bytes(document, maximum=1024) == b"report\r\n"
         finally:
             await bot.podman.close()
         print("PODMAN VERIFIED: private mount, TLS roots, CLI, drawing, browser click, live tab, screenshot, "
-              "photo handoff, quoted images in new and resumed turns")
+              "photo and file handoff, quoted images in new and resumed turns")
 
 
 if __name__ == "__main__":
