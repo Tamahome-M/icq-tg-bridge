@@ -1,5 +1,7 @@
 #ifndef TMM_NATIVE_CAPTURE_H
 #define TMM_NATIVE_CAPTURE_H
+#include "camera_lid_lease.h"
+#include <qdatetime.h>
 #include <qobject.h>
 #include <qstring.h>
 #include <qstringlist.h>
@@ -36,12 +38,15 @@ class CaptureController : public QObject {
     void ready(const QString &path, const QString &mime);
     void error(const QString &reason);
     void cancelled();
+    void videoDialogClosed();
   private slots:
     void poll();
 
   private:
     void camera(const QString &destination, bool video, int seconds, bool useCover = false,
                 bool compact = false);
+    void openCamera(bool video, bool useCover, bool compact);
+    void discardPendingCamera();
     QString cameraFileName(QDialog *) const;
     bool saveCameraResult(QDialog *, const QString &destination, CameraVideoInfo *video = 0,
                           bool rotate = false) const;
@@ -50,6 +55,9 @@ class CaptureController : public QObject {
     QDialog *dialog_;
     CameraUiV8 *videoUi_; // Only while the opted-in dialog is executing.
     bool coverFailed_, originalOrientation_;
+    CameraLidLease lidLease_;
+    QTime leaseStart_;
+    bool waitingForLease_, pendingCompact_, pendingClosed_;
     bool busy_, cancelled_;
     void *cameraLibrary_, *cameraEngineLibrary_;
     void *(*globalModel_)(void *);
