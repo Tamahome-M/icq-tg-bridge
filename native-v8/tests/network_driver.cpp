@@ -172,6 +172,7 @@ int main(int argc, char **argv) {
     cfg.password = "test";
     cfg.encryption = atoi(argv[2]);
     cfg.md5Login = atoi(argv[3]);
+    cfg.ignoreBos = getenv("TMM_TEST_IGNORE_BOS") != 0;
     cfg.psk = "1234";
     if (getenv("TMM_TEST_PASSWORD"))
         cfg.password = getenv("TMM_TEST_PASSWORD");
@@ -204,7 +205,7 @@ int main(int argc, char **argv) {
         client.prefetchDns();
     else
         client.start();
-    time_t end = time(0) + 90;
+    time_t end = time(0) + (getenv("TMM_TEST_REALTIME_RTC") ? 300 : 90);
     bool drainEvents = true;
     while (time(0) < end) {
         pollfd p[2];

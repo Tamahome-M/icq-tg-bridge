@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import subprocess
 import tempfile
 from unittest.mock import patch
 
@@ -209,15 +210,43 @@ async def busy_ui(driver, folder, encrypted, **env):
         assert session.pings_seen == before and not session.closed
 
 
+async def aligned_rtc(driver, folder, encrypted):
+    async with connected(driver, folder, encrypted, TMM_TEST_RTC="1",
+                         TMM_TEST_DISABLE_KEEPALIVE="1", TMM_TEST_MISSED_PINGS="1") as (phone, server, _):
+        session = server.session
+        await control(phone, "pings 120 1", "configured")
+        await wait_for(lambda: session.pings_seen == 1)
+        start = asyncio.get_running_loop().time()
+        await asyncio.sleep(2)
+        assert session.pings_seen == 1, "initial phase produced a redundant ping"
+        for n in (2, 3):
+            await wait_for(lambda: session.pings_seen >= n, timeout=126)
+            elapsed = asyncio.get_running_loop().time() - start
+            assert abs(elapsed - (1 + (n - 1) * 120)) < 3, elapsed
+            assert session.pings_seen == n and server.session is session and not session.closed
+    log = (await phone.p.stderr.read()).decode()
+    assert log.count("aligned rtc_sw enabled") == 1 and log.count("rtc_sw, 120 s, rtc_sw on") == 2, log
+
+
 async def main():
     with tempfile.TemporaryDirectory(prefix="tmm-native-pings-") as directory:
         root = Path(directory)
         if os.environ.get("TMM_NETWORK_DRIVER"):
             driver = shlex.split(os.environ["TMM_NETWORK_DRIVER"])
         else:
+            native = Path(__file__).resolve().parents[1]
+            timer_test = root / "timer-test"
+            subprocess.run(["g++", "-std=c++98", "-Wall", "-Wextra", "-Werror", "-Isrc",
+                            "tests/keepalive_timer_test.cpp", "src/keepalive_timer.cpp",
+                            "-Wl,--wrap=open,--wrap=ioctl", "-o", timer_test], check=True, cwd=native)
+            subprocess.run([timer_test], check=True)
             binary = root / "network-test"
             compile_driver(binary, rtc_adapter=True)
             driver = [str(binary)]
+            if os.environ.get("TMM_TEST_REALTIME_RTC"):
+                await asyncio.gather(*(aligned_rtc(driver, root / str(enc), enc) for enc in (False, True)))
+                print("PASS 120 s aligned RTC, two periods, plain and TMME")
+                return
         for encrypted in (False, True):
             cases = (paused_worker, slow_video, busy_ui, awake_after_video)
             runs = [case(driver, root / case.__name__, encrypted) for case in cases]

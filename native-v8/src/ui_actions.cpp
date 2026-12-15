@@ -115,6 +115,26 @@ void Window::activate(const Row &chosen) {
             info(u("Не удалось открыть контакты телефона"));
         return;
     }
+    if (action == "reply" && view().kind == View::Popup && !view().messages.empty()) {
+        const MessageRecord &source = view().messages[0];
+        ReplyContext reply;
+        QString text = u(source.text).simplifyWhiteSpace();
+        if (text.isEmpty())
+            text = u("Сообщение");
+        if (text.length() > 72) {
+            unsigned limit = 72;
+            if ((text[limit - 1].unicode() & 0xfc00) == 0xd800)
+                --limit;
+            text = text.left(limit) + "...";
+        }
+        reply.preview = text;
+        if (source.nativeId.size() == 8 && (!source.sourceUin || source.sourceUin == id))
+            reply.nativeId = source.nativeId;
+        stack_.pop_back();
+        syncSystemMenu();
+        edit(u("Ответ"), "message", storage_->loadDraft(id), id, false, 2000, reply);
+        return;
+    }
     if (activateJavaMenu(r) || activateSettings(r))
         return;
     if (action == "editor-secret" || action == "editor-copy-all" || action == "editor-copy" ||

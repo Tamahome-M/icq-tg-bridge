@@ -22,7 +22,8 @@ void Window::layoutEditor() {
     if (!editor_ || !inputIndicator_)
         return;
     const int statusHeight = std::max(24, inputIndicator_->sizeHint().height());
-    const bool hideTitle = editAction_ == "message" && settingFlag(settings_, "full_editor") &&
+    const bool hideTitle = editAction_ == "message" && reply_.preview.isEmpty() &&
+                           settingFlag(settings_, "full_editor") &&
                            notice_.isEmpty() && ticker_.isEmpty();
     inputIndicator_->setGeometry(2, hideTitle ? 1 : 29, width() - 4, statusHeight);
     // Motorola's skin may enforce a larger minimum than sizeHint().
@@ -31,7 +32,7 @@ void Window::layoutEditor() {
     editor_->setGeometry(2, top, width() - 4, available);
 }
 void Window::edit(const QString &title, const std::string &action, const std::string &text,
-                  uint32_t uin, bool secret, int maximum) {
+                  uint32_t uin, bool secret, int maximum, const ReplyContext &reply) {
     // A field may already be active (including during native startup/dialog
     // transitions). Merely calling setModalEditing(true) again does nothing,
     // leaving its cached UI interface and password rules from that activation.
@@ -41,6 +42,7 @@ void Window::edit(const QString &title, const std::string &action, const std::st
     saveDraft();
     if (action == "template-edit" && !editAction_.empty()) {
         EditorState parent;
+        parent.reply = reply_;
         parent.title = editTitle_;
         parent.text = editor_->text();
         parent.action = editAction_;
@@ -52,12 +54,15 @@ void Window::edit(const QString &title, const std::string &action, const std::st
         editor_->cursorPosition(&parent.cursorParagraph, &parent.cursorIndex);
         editorParents_.push_back(parent);
     }
+    reply_ = reply;
     editAction_ = action;
     editUin_ = uin;
     editTitle_ = title;
     if (action == "message") {
         ContactRecord *receiver = contact(uin);
-        if (receiver)
+        if (!reply_.preview.isEmpty())
+            editTitle_ = u("Ответ") + " - " + reply_.preview;
+        else if (receiver)
             editTitle_ = u(receiver->name) + u(" - Сообщение");
         maximum = std::max(2000, int(u(text).length()));
     }
@@ -122,7 +127,14 @@ void Window::finishEdit(bool accept) {
     if (accept && action == "message" && !value.empty()) {
         Command c(Command::SendMessage);
         c.uin = id;
+        c.nativeId = reply_.nativeId;
         c.text = value;
+        // Legacy bridges see the preview as part of the text. A reply-aware
+        // bridge removes this one line and submits a native reply instead.
+        if (!reply_.preview.isEmpty()) {
+            QString prefix = "[" + u("В ответ на") + ": " + reply_.preview + "]\n";
+            c.text.insert(0, std::string(prefix.utf8()));
+        }
         c.requestId = client_.nextRequestId();
         c.cookie = ((uint64_t)time(0) << 32) | c.requestId;
         if (!send(c))
@@ -131,7 +143,7 @@ void Window::finishEdit(bool accept) {
         m.uin = id;
         m.outgoing = true;
         m.cookie = c.cookie;
-        m.text = value;
+        m.text = c.text;
         m.time = time(0);
         incoming(m);
     }
@@ -153,6 +165,7 @@ void Window::finishEdit(bool accept) {
     }
     editor_->hide();
     editSecret_ = false;
+    reply_ = ReplyContext();
     editAction_.clear();
     editKey_.clear();
     while (stack_.size() > editDepth_)
@@ -163,7 +176,7 @@ void Window::finishEdit(bool accept) {
         editorParents_.pop_back();
         editKey_ = parent.key;
         edit(parent.title, parent.action, std::string(parent.text.utf8()), parent.uin,
-             parent.secret, parent.maximum);
+             parent.secret, parent.maximum, parent.reply);
         editDepth_ = parent.depth;
         editor_->setCursorPosition(parent.cursorParagraph, parent.cursorIndex);
         // The original message stays suspended until the template list closes.

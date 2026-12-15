@@ -61,6 +61,17 @@ int main() {
     std::vector<uint32_t> quiet;
     quiet.push_back(1000011);
     ClientConfig c = clientSettings(s, "/tmp/cache", quiet);
+    const SettingField *bos = settingField("ignore_bos");
+    assert(bos && std::string(bos->section) == "network" && settingIsToggle(bos->key));
+    assert(!c.ignoreBos && !ClientConfig().ignoreBos);
+    s.setBool(bos->key, true);
+    assert(validateNetworkSettings(s, error));
+    ClientConfig pinned = clientSettings(s, "/tmp/cache", quiet);
+    assert(pinned.ignoreBos && pinned.host == c.host && pinned.port == c.port);
+    s.set(bos->key, "2");
+    assert(!validateNetworkSettings(s, error));
+    s.setBool(bos->key, false);
+    assert(!clientSettings(s, "/tmp/cache", quiet).ignoreBos);
     assert(c.host == "bridge.example" && c.port == 5191 && c.uin == "123456");
     assert(c.network == "mobile" && c.profile == "Internet");
     assert(!c.md5Login && c.encryption && c.psk == "1234");

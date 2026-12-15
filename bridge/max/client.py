@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from typing import Awaitable, Callable
 
 from ..phonebook import international_number
+from ..updates import change_id, reply_text
 from ..history import HistoryItem, MissedMessage, SentMessage, audio_filename, is_audio_file
 from ..mentions import mentions_all
 from ..quotes import QuoteContent, QuoteMedia, QuoteError, filename, check_size, save_bytes
@@ -165,6 +166,16 @@ def _caption(msg, content) -> str:
 def _media_attachments(content) -> list:
     return [(kind, attach) for attach in _attr(content, "attaches", [])
             if (kind := _media_kind(attach))]
+
+
+def with_reply(msg, text: str) -> str:
+    link = _attr(msg, "link")
+    if not text or _enum_value(_attr(link, "type", "")).upper() != "REPLY":
+        return text
+    source = _attr(link, "message")
+    number = _attr(source, "id", _attr(link, "messageId"))
+    preview = describe_message(source) if source else ""
+    return reply_text(text, preview, number=number)
 
 
 def message_content(msg) -> tuple[str, str, str]:
@@ -332,6 +343,16 @@ class MaxSide:
         @client.on_message()
         async def _message(message, *_):
             await self._on_new_message(message)
+
+        if hasattr(client, "on_message_edit"):
+            @client.on_message_edit()
+            async def _edit(message, *_):
+                await self._on_new_message(message, edited=True)
+
+        if hasattr(client, "on_message_delete"):
+            @client.on_message_delete()
+            async def _deleted(event, *_):
+                await self._on_delete(event)
 
         @client.on_typing()
         async def _typing(event, *_):
@@ -681,7 +702,16 @@ class MaxSide:
 
     # --- события --------------------------------------------------------
 
-    async def _on_new_message(self, message) -> None:
+    async def _on_delete(self, event) -> None:
+        chat_id = _attr(event, "chat_id")
+        if chat_id is None:
+            return
+        for mid in dict.fromkeys(_attr(event, "message_ids", [])):
+            if mid:
+                await self.on_message(to_peer(int(chat_id)), "", f"[Удалено] Сообщение #{mid}",
+                                      int(time.time()), 0, message_id=change_id(mid, deleted=True))
+
+    async def _on_new_message(self, message, *, edited: bool = False) -> None:
         try:
             raw_chat_id = _attr(message, "chat_id")
             if raw_chat_id is None:
@@ -707,9 +737,17 @@ class MaxSide:
                 sender = "Я"
             elif self.cfg.show_sender_in_groups and not private:
                 sender = self._user_name(await self._user(sender_id)) or ""
+            text = with_reply(message, text)
+            mid = _attr(message, "id", 0)
+            if edited:
+                if mid:
+                    revision = _attr(message, "edited_at", _attr(message, "modified", 0))
+                    await self.on_message(to_peer(chat_id), sender, "[Изменено] " + text,
+                                          int(time.time()), 0, mention=not mine and self.mentions_me(message),
+                                          message_id=change_id(mid, text=text, revision=revision))
+                return
             shown = await self.on_message(to_peer(chat_id), sender, text, ts, 0, attach=attach,
-                                          message_id=_attr(message, "id", 0),
-                                          source_ts=int(_attr(message, "time", 0) or 0),
+                                          message_id=mid, source_ts=int(_attr(message, "time", 0) or 0),
                                           mention=not mine and self.mentions_me(message), outgoing=mine)
             if (self.cfg.mark_read and shown and not mine
                     and (self.phone_online is None or self.phone_online())):
@@ -845,11 +883,16 @@ class MaxSide:
             self._own_ids.pop(next(iter(self._own_ids)))
 
     async def send(self, peer_id: int, text: str, topic_id: int = 0, *, plain: bool = False,
-                   attachments=None) -> int | None:
+                   attachments=None, reply_to: int = 0) -> int | None:
         """Отправляет сообщение; возвращает его время в счёте MAX — по нему
         же потом приходит отметка прочтения."""
         chat_id = from_peer(peer_id)
-        if plain:
+        if reply_to:
+            source = await self._quote_source(peer_id, reply_to)
+            if source is None or _enum_value(_attr(source, "status", "")).upper() == "REMOVED":
+                return None
+            message = await self.client.send_message(chat_id, text, reply_to=reply_to)
+        elif plain:
             # В PyMax send_message всегда разбирает Markdown (даже экранированный).
             # Для цитаты передаём исходный текст и пустую разметку напрямую.
             from pymax.api.messages.payloads import SendMessagePayload, SendMessagePayloadMessage
@@ -997,7 +1040,7 @@ class MaxSide:
             if not text:
                 continue
             who, mine = await self._who(msg, kind == "user", chat_name)
-            items.append(HistoryItem(when, who, text, int(_attr(msg, "id", 0) or 0),
+            items.append(HistoryItem(when, who, with_reply(msg, text), int(_attr(msg, "id", 0) or 0),
                                      media, outgoing=mine, attach=attach))
         items.reverse()
         return items
@@ -1020,7 +1063,7 @@ class MaxSide:
             sender = "" if private else (self._user_name(
                 await self._user(int(_attr(msg, "sender", 0) or 0))) or "?")
             message_id = _attr(msg, "id", 0)
-            out.append(MissedMessage(ts, sender, text, message_id, attach, self.mentions_me(msg),
+            out.append(MissedMessage(ts, sender, with_reply(msg, text), message_id, attach, self.mentions_me(msg),
                                      source_ts=int(_attr(msg, "time", 0) or 0)))
         out.reverse()
         return out

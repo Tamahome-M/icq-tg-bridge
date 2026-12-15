@@ -200,6 +200,9 @@ def run_pure() -> None:
         answer = fake.message(raw_event(12, GROUP, BOSS, "да", reply={
             "quote": True, "payload": {"body": body}}))
         assert answer.text == "да", answer.text
+    photo_reply = fake.message(raw_event(12, GROUP, BOSS, "да", reply={
+        "senderHuid": ME, "quote": True, "payload": {"type": "photo"}}))
+    assert photo_reply.text == "[в ответ мне: сообщение] да"
     long_quote = fake.message(raw_event(13, GROUP, ME, "ок", reply={
         "senderHuid": BOSS, "senderName": "Шеф", "payload": {"body": "я" * 100}}))
     assert long_quote.text == "[в ответ Шеф: " + "я" * 60 + "…] ок"
@@ -356,7 +359,11 @@ async def run_side() -> None:
     edited["editedAt"] = NOW_MS
     await side._on_new_message(fake.message(edited))
     assert got == [(personal, "", "ужин в семь", "", False),
-                   (group, "Шеф", "зайди @Вася", "", True)], got
+                   (group, "Шеф", "зайди @Вася", "", True),
+                   (personal, "", "[Изменено] правка", "", False)], got
+    edited["deletedAt"] = NOW_MS + 1
+    await side._on_new_message(fake.message(edited))
+    assert got[-1] == (personal, "", "[Удалено] Сообщение", "", False)
     cfg.mirror_outgoing = True
     await side._on_new_message(fake.message(raw_event(24, PERSONAL, ME, "с ноутбука")))
     assert got[-1] == (personal, "Я", "с ноутбука", "", False)

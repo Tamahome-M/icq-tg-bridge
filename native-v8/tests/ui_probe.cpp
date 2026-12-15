@@ -1257,14 +1257,28 @@ class UiProbe {
         w.home();
         w.activate(Row(QString::null, "settings"));
         w.activate(Row(QString::null, "settings:network"));
+        require(w.view().rows.size() > 2 && w.view().rows[1].action == "field:port" &&
+                    w.view().rows[2].action == "field:ignore_bos",
+                "Network shows the BOS override after Port");
+        w.activate(Row(w.view().rows[2]));
+        require(w.settingsDraft_.getBool("ignore_bos") && !w.settings_.getBool("ignore_bos"),
+                "BOS override is staged in Network");
+        w.finishSettings(false);
+        require(!w.settings_.getBool("ignore_bos"), "Back discards BOS override");
+        w.activate(Row(QString::null, "settings:network"));
+        w.chooseSetting("ignore_bos");
         w.chooseSetting("encryption");
         require(w.settingsDraft_.getBool("encryption") && !w.settings_.getBool("encryption"),
                 "network toggle remains staged until Save");
         w.finishSettings(true);
         require(w.settings_.getBool("encryption"), "saved network setting persists");
+        require(reloaded.load(w.settings_.path(), initialError) && reloaded.getBool("ignore_bos"),
+                "BOS override survives a settings reload");
         w.settings_.set("language", "en");
         w.applySettings();
         require(uiText("Настройки") == "Settings", "English UI translation");
+        require(uiText("Игнорировать адрес BOS") == "Ignore BOS address",
+                "English BOS setting label");
         w.settings_.set("language", "ru");
         w.applySettings();
         w.quiet_.push_back(a.uin);

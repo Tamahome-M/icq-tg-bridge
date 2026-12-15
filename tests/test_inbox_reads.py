@@ -316,7 +316,8 @@ class ExpressWatch(unittest.TestCase):
         node = Path(playwright.__file__).parent/"driver/node"
         source = r'''const assert=require('assert'),fs=require('fs');
 const watch=eval('('+JSON.parse(fs.readFileSync(0,'utf8'))+')'),subscribers=[],emitted=[];
-const initial={groupChatId:'chat',readPositionAt:50,positionEventInsertedAt:50};
+const first={syncId:'1',insertedAt:5},latest={syncId:'2',insertedAt:10};
+const initial={groupChatId:'chat',readPositionAt:50,positionEventInsertedAt:50,lastEvent:latest};
 let state={chats:[initial],user:{huid:'me'},typing:new Map(),groupCall:{},presences:{userPresences:new Map()}};
 global.location={hash:'#/chats'};
 global.window={__store:{getState:()=>state,subscribe:f=>subscribers.push(f)},__expressEmit:s=>emitted.push(JSON.parse(s))};
@@ -332,6 +333,15 @@ update({positionEventInsertedAt:170});assert.deepEqual(emitted,[{watch:'inbox-re
 assert.equal(window.__exInboxReads.get('chat'),170);
 emitted.length=0;update({positionEventInsertedAt:160});assert.deepEqual(emitted,[]);
 assert.equal(window.__exInboxReads.get('chat'),170);assert.equal(subscribers.length,count);
+window.__exSlim = e => e;
+state.messages = [first,latest,{syncId:'3',editedAt:2}];
+update({});assert.deepEqual(emitted,[]); // loading old messages is silent
+const edit={...first,editedAt:90},deletion={...latest,deletedAt:91};
+state.messages=[edit,latest];update({});assert.deepEqual(emitted,[edit]);
+state.messages=[edit,deletion];update({lastEvent:deletion});update({lastEvent:deletion});
+assert.deepEqual(emitted,[edit,deletion]); // same revision in both views
+state.messages=[];update({lastEvent:{...latest,editedAt:92}});
+assert.equal(emitted.length,3);assert.equal(emitted[2].editedAt,92);
 console.log('PASS: own/peer read positions stay separate; bridge history reads do not emit own-read events or change snapshot read positions');'''
         subprocess.run([str(node), "-e", source], input=json.dumps(JS_WATCH), text=True,
                        check=True, timeout=20)

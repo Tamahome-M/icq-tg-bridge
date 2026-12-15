@@ -9,6 +9,8 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+from .updates import is_change
+
 # UIN чатов начинаются отсюда: семизначные, как настоящие ICQ-номера,
 # и заведомо выше UIN владельца из конфига.
 UIN_BASE = 1000000
@@ -98,6 +100,7 @@ class Storage:
                 message_id TEXT NOT NULL,
                 PRIMARY KEY (uin, message_id)
             );
+            CREATE INDEX IF NOT EXISTS processed_by_id ON processed_messages(message_id);
             CREATE TABLE IF NOT EXISTS held (
                 id   INTEGER PRIMARY KEY AUTOINCREMENT,
                 uin  INTEGER NOT NULL,
@@ -451,6 +454,12 @@ class Storage:
         issued = int(self.get_meta(f"max_photo_ref_sequence:{uin}", "0"))
         return reference if 2**64 - reference > issued else None
 
+    def message_chats(self, message_id: int) -> list[tuple[int, int]]:
+        """A Telegram deletion can omit both chat and topic."""
+        return [tuple(row) for row in self.conn.execute(
+            "SELECT c.peer_id, c.topic_id FROM processed_messages p JOIN contacts c ON c.uin=p.uin "
+            "WHERE p.message_id=?", (str(message_id),))]
+
     def message_processed(self, uin: int, message_id: int | str) -> bool:
         return bool(message_id) and self.conn.execute(
             "SELECT 1 FROM processed_messages WHERE uin = ? AND message_id = ?",
@@ -493,7 +502,7 @@ class Storage:
         with self._message_transaction():
             if not self._remember_message(uin, message_id):
                 return False
-            if message_id:
+            if message_id and not is_change(message_id):
                 self.conn.execute(
                     "UPDATE contacts SET last_ts = MAX(last_ts, ?) WHERE uin = ?", (ts, uin))
             if not forced and self._inbox_read(uin, source_id, ts, source_ts):
@@ -678,6 +687,8 @@ class Storage:
                 contact = self.contact_by_peer(peer_id, topic_id)
                 if contact is not None:
                     self._remember_message(contact.uin, message_id)
+            if is_change(message_id):
+                return
             self.conn.execute(
                 "UPDATE contacts SET last_ts = ? WHERE peer_id = ? AND topic_id = ? AND last_ts < ?",
                 (ts, peer_id, topic_id, ts),

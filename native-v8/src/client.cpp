@@ -296,8 +296,10 @@ class Client::Impl : public Cancellation, public ReadWatch {
         }
         if (changed)
             pingTimer.reset(cfg.pingSeconds);
-        if (received)
+        if (received) {
             unansweredPings = 0;
+            pingTimer.received();
+        }
         if (!pingTimer.due())
             return;
         if (cfg.missedPings && unansweredPings >= cfg.missedPings && !socket.buffered()) {
@@ -509,7 +511,9 @@ class Client::Impl : public Cancellation, public ReadWatch {
             throw Error("Сервер не выдал cookie");
         std::string host = cfg.host;
         unsigned port = cfg.port;
-        if (!reply[5].empty()) {
+        // Some bridges advertise a private BOS endpoint. In that case keep
+        // the login IP and port, but still open a new session with its cookie.
+        if (!cfg.ignoreBos && !reply[5].empty()) {
             host = reply[5];
             size_t colon = host.rfind(':');
             if (colon != std::string::npos) {
@@ -1140,10 +1144,14 @@ class Client::Impl : public Cancellation, public ReadWatch {
                 Reader r(random);
                 c.cookie = r.u64();
             }
-            send(4, 6,
-                 be64(c.cookie) + be16(1) + p8(decimal(c.uin)) + tlv(2, messageBody(c.text)) +
-                     tlv(3, std::string()),
-                 c.requestId);
+            std::string body = be64(c.cookie) + be16(1) + p8(decimal(c.uin)) +
+                               tlv(2, messageBody(c.text)) + tlv(3, std::string());
+            if (!c.nativeId.empty()) {
+                if (c.nativeId.size() != 8)
+                    throw Error("Неверный номер сообщения для ответа");
+                body += tlv(0x9007, c.nativeId);
+            }
+            send(4, 6, body, c.requestId);
             MessageRecord m;
             m.uin = m.sourceUin = c.uin;
             m.cookie = c.cookie;

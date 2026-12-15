@@ -93,6 +93,8 @@ class FakeMax:
 
     def on_start(self): return self._reg("start")()
     def on_message(self, *f): return self._reg("message")()
+    def on_message_edit(self, *f): return self._reg("edit")()
+    def on_message_delete(self, *f): return self._reg("delete")()
     def on_typing(self, *f): return self._reg("typing")()
     def on_presence(self, *f): return self._reg("presence")()
     def on_message_read(self, *f): return self._reg("read")()

@@ -25,6 +25,7 @@ from . import photos
 from .photos import PhotoStore
 from .phonebook import directory
 from . import profiles
+from .updates import is_change
 from .quotes import QuoteError, text_parts, utf16_size
 from .render import Item, RenderStore, Transcoder
 from .videos import VideoSpec, VideoStore
@@ -79,6 +80,7 @@ class Bridge:
         self.telegram = TelegramSide(cfg, self.on_telegram_message, self.on_telegram_status,
                                      self.on_telegram_typing, self.on_telegram_read,
                                      on_inbox_read=self.on_inbox_read,
+                                     resolve_deleted=self.deleted_chat,
                                      phone_online=lambda: self.oscar.online)
         # Вторая сеть: чаты MAX живут в той же базе под своими номерами и
         # ходят через те же обработчики — по номеру видно, чьё сообщение.
@@ -106,6 +108,7 @@ class Bridge:
                                  self.fetch_file, self.send_document,
                                  self.chat_list, self.open_chat, self.group_paths,
                                  video_link=self.video_link, audio_link=self.audio_link, on_quote=self.on_phone_quote,
+                                 on_reply=self.on_phone_message,
                                  quote_supported=self.quote_supported,
                                  quote_reference=self.quote_reference,
                                  on_quiet_chats=self.on_phone_quiet_chats, phonebook=self.phonebook)
@@ -1286,6 +1289,20 @@ class Bridge:
 
     # --- маршрутизация --------------------------------------------------
 
+    def deleted_chat(self, peer: int | None, message_id: int) -> tuple[int, int] | None:
+        # Non-channel Telegram deletions carry only an account-wide ID.
+        # Channel IDs, MAX IDs and topic-local references may coincide.
+        matches = [(p, t) for p, t in self.storage.message_chats(message_id)
+                   if self._network_key(p) == "telegram" and p not in BOT_PEERS
+                   and (p == peer if peer is not None else p > -10**12)]
+        if len(matches) == 1:
+            return matches[0]
+        if peer is not None and not matches:
+            uins = self.storage.uins_for_peer(peer)
+            if len(uins) == 1 and self.storage.contact_by_peer(peer, 0):
+                return peer, 0
+        return None
+
     async def on_telegram_message(self, peer_id: int, sender: str, text: str,
                                   ts: int = 0, topic_id: int = 0, attach: str = "",
                                   mention: bool = False, always: bool = False,
@@ -1386,7 +1403,7 @@ class Bridge:
             log.debug("из %s: %s: %s", net, name, text[:300])
         # Отмечаем даже то, что легло в очередь: оно уже сохранено в базе,
         # и при следующем запуске догружать его повторно не нужно.
-        if accepted and ts:
+        if accepted and ts and not is_change(message_id):
             self.storage.note_delivered(peer_id, ts, topic_id)
         return accepted and not deferred_mute
 
@@ -1581,6 +1598,10 @@ class Bridge:
                     and (contact.peer_id != CODEX_PEER or self.codex_history is not None))
 
     def quote_reference(self, uin: int, source: int | str) -> int:
+        if is_change(source):
+            if source.startswith("delete:"):
+                return 0
+            source = source.split(":")[1]
         ref = self.storage.quote_reference(uin, source)
         if ref < MAX_ALIAS_FLOOR and not (isinstance(source, str) and "/" in source):
             return ref
@@ -1709,13 +1730,16 @@ class Bridge:
             log.exception("не удалось процитировать %s из %s в %s", message_id, source.title, target.title)
             return "Сообщение не удалось процитировать. Возможно, оно удалено или пересылка запрещена."
 
-    async def on_phone_message(self, uin: int, text: str) -> int | None:
+    async def on_phone_message(self, uin: int, text: str, reply_to: int = 0) -> int | None:
         """Возвращает номер отправленного сообщения в Telegram либо None."""
         contact = self.storage.contact_by_uin(uin)
         if contact is None:
             log.warning("сообщение на неизвестный UIN %d", uin)
             return None
 
+        if reply_to and contact.peer_id in BOT_PEERS:
+            await self.reply(contact, "Эта служба не поддерживает ответы на сообщения.")
+            return None
         if contact.peer_id in BOT_PEERS:
             # Галочку телефону — сразу, ответ придёт отдельным сообщением,
             # когда бот закончит думать.
@@ -1726,7 +1750,7 @@ class Bridge:
             self._start_assistant(contact, text)
             return receipt
 
-        command = history.parse(text)
+        command = None if reply_to else history.parse(text)
         if command is not None:
             await self.run_command(contact, command)
             return -1          # команда обработана, номера сообщения нет
@@ -1737,7 +1761,20 @@ class Bridge:
         if self.cfg.text_to_emoji:
             text = emoji.to_emoji(text)
         try:
-            message_id = await self.side_for(contact.peer_id).send(contact.peer_id, text, contact.topic_id)
+            side = self.side_for(contact.peer_id)
+            if reply_to:
+                source = reply_to
+                if is_max_peer(contact.peer_id):
+                    source = self.storage.max_quote_source(uin, reply_to)
+                elif is_express_peer(contact.peer_id):
+                    source = self.storage.quote_source(uin, reply_to)
+                message_id = (await side.send(contact.peer_id, text, contact.topic_id, reply_to=source)
+                              if source else None)
+                if not message_id:
+                    await self.reply(contact, "Ответ не отправлен. Исходное сообщение недоступно.")
+                    return None
+            else:
+                message_id = await side.send(contact.peer_id, text, contact.topic_id)
             log.info("-> %s: %d симв.", contact.title, len(text))
             log.debug("-> %s: %s", contact.title, text[:200])
             return message_id

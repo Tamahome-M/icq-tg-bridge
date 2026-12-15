@@ -75,7 +75,12 @@ struct ChatState {
           stamp(0), loaded(false), historyStarted(false), historyMore(false), historyLoaded(false),
           historyQueued(false) {}
 };
+struct ReplyContext {
+    QString preview;
+    std::string nativeId;
+};
 struct EditorState {
+    ReplyContext reply;
     QString title, text;
     std::string action, key;
     uint32_t uin;
@@ -143,6 +148,7 @@ class Window : public QWidget {
     InputIndicator *inputIndicator_;
     SystemMenu *systemMenu_;
     SystemChrome *systemChrome_;
+    ReplyContext reply_;
     std::string data_, editAction_, editKey_, pendingFileAction_, playPath_, downloadName_,
         quoteId_, quoteText_, videoToken_, receivedPath_, receivedName_, settingsSection_;
     uint32_t editUin_, quoteUin_, captureUin_, pickUin_, videoUin_, videoSegment_, outgoingRequest_;
@@ -227,7 +233,7 @@ class Window : public QWidget {
     ContactRecord *contact(uint32_t);
     const MessageRecord *selectedMessage() const;
     void edit(const QString &, const std::string &, const std::string &, uint32_t uin = 0,
-              bool secret = false, int maximum = 4096);
+              bool secret = false, int maximum = 4096, const ReplyContext &reply = ReplyContext());
     void finishEdit(bool accept);
     void editorMenu();
     void layoutEditor();

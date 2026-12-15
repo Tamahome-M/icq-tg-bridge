@@ -71,6 +71,10 @@ async def scenario(executable, folder, encryption, md5):
     blob = b'\xff\xd8' + bytes(range(256))*600
     photo = b'\xff\xd8native-image'
     avatar_hash = b'a'*16
+    replies = []
+    async def reply(uin, text, parent):
+        replies.append((uin, text, parent))
+        return type('Sent', (int,), {'message_id': 123457})(123457)
     async def outgoing(uin, text): sent.append((uin, text)); return type('Sent', (int,), {'message_id': 123456})(123456)
     async def history(uin, count, offset=0):
         if uin == second: raise ConnectionError('Сеть временно недоступна')
@@ -103,7 +107,7 @@ async def scenario(executable, folder, encryption, md5):
     server = OscarServer(cfg, store, outgoing, store.contacts, lambda uin: C.STATUS_ONLINE,
                          avatar=avatar, icon_hash=lambda uin: avatar_hash, fetch_attachment=attachment, fetch_history=history,
                          fetch_video=video, fetch_voice=voice, fetch_file=file, chat_list=chat_list, open_chat=open_chat,
-                         on_quote=quote, quote_supported=lambda uin: True, on_photo=send_photo, on_voice=send_voice,
+                         on_reply=reply, on_quote=quote, quote_supported=lambda uin: True, on_photo=send_photo, on_voice=send_voice,
                          on_video=send_video, on_file=send_file, chat_info=info, search=search,
                          on_privacy=on_privacy, on_remove=on_remove, phonebook=phonebook)
     server.on_typing = on_typing
@@ -180,6 +184,20 @@ async def scenario(executable, folder, encryption, md5):
         await phone.command(16, 11, who, source=who, ref=bytes.fromhex(ref['ref']))
         assert (await phone.response(11, 11))['flag']
         assert quotes == [(who, who, 123456)]
+        parent = bytes.fromhex(ref['ref'])
+        wire_text = '[В ответ на: Привет 😀]\nОтвет\nещё строка'
+        await phone.command(0, 410, who, text=wire_text, ref=parent)
+        follow = await phone.wait(lambda e: e.get('type') == 4 and
+                                  e.get('ref') == (123457).to_bytes(8, 'big').hex())
+        assert replies == [(who, 'Ответ\nещё строка', 123456)] and follow['uin'] == who
+        assert await server.confirm_read(who, 123457) == 1
+        await phone.wait(lambda e: e.get('type') == 4 and e.get('delivery') == 2 and
+                         e['cookie'] == follow['cookie'])
+        server.on_reply = None
+        await phone.command(0, 411, who, text=wire_text, ref=parent)
+        await phone.wait(lambda e: e.get('type') == 4 and e.get('ref') == ref['ref'])
+        assert sent[-1] == (who, wire_text) and len(replies) == 1
+        server.on_reply = reply
         await phone.command(3, 12, who, limit=10)
         page = await phone.response(12, 6)
         assert page['more'] and page['offset'] == 1 and page['messages'][0]['thread'] == second, page
@@ -345,6 +363,50 @@ async def negative_cases(executable, folder):
     finally: await server.stop();store.close()
 
 
+async def bos_redirect(executable, folder):
+    for ignore, encrypted, md5 in ((False, False, True), (True, True, True), (True, False, False)):
+        cfg = Config(oscar_host='127.0.0.1', oscar_port=0, oscar_uin='12345',
+                     oscar_password='test', oscar_psk='1234')
+        store = Storage(':memory:')
+        async def outgoing(*_): return 1
+        server = OscarServer(cfg, store, outgoing, store.contacts, lambda _: C.STATUS_ONLINE)
+        redirected = asyncio.Event()
+
+        async def bos(reader, writer):
+            redirected.set()
+            await server._accept(reader, writer)
+
+        await server.start()
+        cfg.oscar_port = server._server.sockets[0].getsockname()[1]
+        listener = await asyncio.start_server(bos, '127.0.0.1', 0)
+        cfg.bos_port = listener.sockets[0].getsockname()[1]
+        cfg.bos_host = '127.0.0.2' if ignore else '127.0.0.1'
+        env = dict(os.environ)
+        if ignore:
+            env['TMM_TEST_IGNORE_BOS'] = '1'
+        process = await asyncio.create_subprocess_exec(
+            *executable, str(cfg.oscar_port), str(int(encrypted)), str(int(md5)), str(folder),
+            env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        try:
+            phone = Phone(process)
+            event = await phone.wait(lambda e: e.get('type') == 12 or
+                                     (e.get('type') == 0 and e.get('state') == 2))
+            assert event['type'] == 0 and server.session is not None, event
+            assert redirected.is_set() == (not ignore)
+            assert bool(server.session.encrypted) == encrypted
+        finally:
+            if process.returncode is None:
+                process.stdin.write(b'quit\n')
+                await process.stdin.drain()
+                await asyncio.wait_for(process.wait(), 5)
+            listener.close()
+            await server.stop()
+            await listener.wait_closed()
+            store.close()
+    print('PASS native BOS redirect, configured host and port override, TMME and legacy login')
+
+
 async def password_cases(executable, folder):
     cases = [
         ('12345678901234567890', '12345678901234567890', True),
@@ -392,6 +454,7 @@ async def main():
         for encrypted,md5 in ((False,True),(True,True),(False,False)):
             cache=folder/f'cache-{encrypted}-{md5}';cache.mkdir()
             await scenario(command,cache,encrypted,md5)
+        await bos_redirect(command, folder)
         await password_cases(command, folder)
         if not os.environ.get("TMM_NETWORK_DRIVER"): await negative_cases(command,folder)
 

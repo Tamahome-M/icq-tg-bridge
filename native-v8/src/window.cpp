@@ -1137,7 +1137,7 @@ void Window::drawFrame(QPainter &p) {
     // Transparent native skin parts blend against the phone's palette in menus.
     p.fillRect(rect(), systemMenuVisible() ? palette().active().background() : bodyColor(1));
     if (!(editor_ && editor_->isVisible() && editAction_ == "message" &&
-          settingFlag(settings_, "full_editor") && notice_.isEmpty() && ticker_.isEmpty()))
+          reply_.preview.isEmpty() && settingFlag(settings_, "full_editor") && notice_.isEmpty() && ticker_.isEmpty()))
         drawHeader(p);
     drawFooter(p);
     if (view().kind == View::Transfer || view().kind == View::Recording) {

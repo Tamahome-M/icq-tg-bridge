@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+from functools import cached_property
+import hashlib
 import io
 import time
 import logging
@@ -16,6 +18,7 @@ from telethon import TelegramClient, events, functions, types, utils
 
 from ..history import HistoryItem, MAX_ALBUM_PHOTOS, MissedMessage, SentMessage, audio_filename, is_audio_file
 from ..phonebook import international_number
+from ..updates import change_id, reply_text
 from ..mentions import mentions_all, utf16_text
 from ..quotes import QuoteContent, QuoteMedia, QuoteError, check_size, filename
 
@@ -56,13 +59,23 @@ class Dialog:
     read_inbox: int = 0        # own read position: TG message ID, other networks native ms
 
 
+@dataclass(frozen=True)
+class RecentMessage:
+    topic: int
+    sender: str
+    preview: str
+    timestamp: int
+    digest: bytes
+
+
 class TelegramSide:
     def __init__(self, cfg, on_message: Callable[[int, str, str, int, int], Awaitable[None]],
                  on_status: Callable[[int, str], Awaitable[None]] | None = None,
                  on_typing: Callable[[int, bool], Awaitable[None]] | None = None,
                  on_read: Callable[[int, int], Awaitable[None]] | None = None,
                  on_inbox_read: Callable[..., Awaitable[None]] | None = None,
-                 phone_online: Callable[[], bool] | None = None):
+                 phone_online: Callable[[], bool] | None = None,
+                 resolve_deleted: Callable[[int | None, int], tuple[int, int] | None] | None = None):
         self.cfg = cfg
         self.on_message = on_message
         self.on_status = on_status
@@ -70,6 +83,7 @@ class TelegramSide:
         self.on_read = on_read
         self.on_inbox_read = on_inbox_read
         self.phone_online = phone_online
+        self.resolve_deleted = resolve_deleted
         self.client = TelegramClient(
             cfg.tg_session, cfg.tg_api_id, cfg.tg_api_hash,
             device_model=cfg.tg_device_model,
@@ -99,6 +113,8 @@ class TelegramSide:
         if self._handlers_bound:
             return
         self.client.add_event_handler(self._on_new_message, events.NewMessage(incoming=True))
+        self.client.add_event_handler(self._on_edit, events.MessageEdited())
+        self.client.add_event_handler(self._on_delete, events.MessageDeleted())
         if self.cfg.mirror_outgoing:
             # Написанное с других устройств — тоже часть разговора на телефоне.
             self.client.add_event_handler(self._on_own_message,
@@ -434,6 +450,83 @@ class TelegramSide:
                 return topic.title or ""
         return ""
 
+    @cached_property
+    def _recent_messages(self) -> dict[tuple[int, int], RecentMessage]:
+        # Only a small preview and routing information. No Telegram objects
+        # (which can retain photos and entire entity caches) or extra disk log.
+        return {}
+
+    def _remember(self, peer, mid, topic, sender, text, stamp):
+        if not mid:
+            return
+        recent = self._recent_messages
+        recent[peer, mid] = RecentMessage(topic, sender, text[:160], stamp,
+                                          hashlib.sha256(text.encode()).digest())
+        if len(recent) > 2048:
+            del recent[next(iter(recent))]
+
+    async def _with_reply(self, peer, message, text, *, live=False):
+        header = getattr(message, "reply_to", None)
+        parent = getattr(header, "reply_to_msg_id", None)
+        if not parent or (getattr(header, "forum_topic", False) and parent == topic_of(message)):
+            return text  # Posting to the forum topic itself is not a reply.
+        other = getattr(header, "reply_to_peer_id", None)
+        if other and utils.get_peer_id(other) != peer:
+            return reply_text(text, getattr(header, "quote_text", "") or "", number=parent)
+        known = self._recent_messages.get((peer, parent))
+        preview = getattr(header, "quote_text", None) or (known.preview if known else "")
+        name = known.sender if known else ""
+        if not preview and live and callable(getattr(message, "get_reply_message", None)):
+            try:
+                source = await message.get_reply_message()
+                if (isinstance(source, types.Message) and source.id == parent and source.peer_id
+                        and utils.get_peer_id(source.peer_id) == peer):
+                    preview = describe_message(source)
+                    name = "Я" if source.out else utils.get_display_name(source.sender) or ""
+            except Exception:
+                log.debug("текст исходного сообщения недоступен", exc_info=True)
+        return reply_text(text, preview, name=name, number=parent)
+
+    async def _on_edit(self, event) -> None:
+        msg = event.message
+        if msg.out and not self.cfg.mirror_outgoing:
+            return
+        peer = utils.get_peer_id(msg.peer_id)
+        topic = await self._topic_in(event)
+        text = describe_message(msg)
+        previous = self._recent_messages.get((peer, msg.id))
+        if not text or (previous and previous.digest == hashlib.sha256(text.encode()).digest()):
+            return
+        sender = previous.sender if previous else ""
+        if msg.out:
+            sender = "Я"
+        elif not sender and self.cfg.show_sender_in_groups and not event.is_private:
+            sender = await self._sender_name(msg, {})
+        self._remember(peer, msg.id, topic, sender, text, int(msg.date.timestamp()))
+        revision = getattr(msg, "edit_date", None)
+        stamp = int(revision.timestamp()) if revision else int(time.time())
+        body = await self._with_reply(peer, msg, text, live=True)
+        await self.on_message(peer, sender, "[Изменено] " + body, stamp, topic,
+                              message_id=change_id(msg.id, text=text, revision=revision),
+                              mention=not msg.out and self.mentions_me(msg))
+
+    async def _on_delete(self, event) -> None:
+        for mid in dict.fromkeys(event.deleted_ids):
+            peer = event.chat_id
+            matches = [(p, entry.topic) for (p, key), entry in self._recent_messages.items()
+                       if key == mid and (p == peer if peer is not None else p > -10**12)]
+            where = matches[0] if len(matches) == 1 else None
+            if not matches and self.resolve_deleted:
+                where = self.resolve_deleted(peer, mid)
+            if not where:
+                continue
+            chat, topic = where
+            known = self._recent_messages.pop((chat, mid), None)
+            label = ("Сообщение от " + time.strftime("%H:%M", time.localtime(known.timestamp))
+                     if known and known.timestamp else f"Сообщение #{mid}")
+            await self.on_message(chat, known.sender if known else "", "[Удалено] " + label,
+                                  int(time.time()), topic, message_id=change_id(mid, deleted=True))
+
     async def _on_new_message(self, event) -> None:
         await self._receive_event(event, outgoing=False)
 
@@ -516,8 +609,12 @@ class TelegramSide:
                 sender = utils.get_display_name(await event.get_sender()) or ""
             except Exception:
                 pass
-        shown = await self.on_message(utils.get_peer_id(first.peer_id), sender, text,
-                                      int(last.date.timestamp()), await self._topic_in(event),
+        peer, topic = utils.get_peer_id(first.peer_id), await self._topic_in(event)
+        for member in post:
+            self._remember(peer, getattr(member, "id", 0), topic, sender, text, int(member.date.timestamp()))
+        text = await self._with_reply(peer, first, text, live=True)
+        shown = await self.on_message(peer, sender, text,
+                                      int(last.date.timestamp()), topic,
                                       attach=attach, message_id=getattr(last, "id", 0),
                                       mention=not outgoing and any(self.mentions_me(m) for m in post), outgoing=outgoing)
         if (not outgoing and self.cfg.mark_read and shown
@@ -585,7 +682,10 @@ class TelegramSide:
         names: dict[int, str] = {}
 
         items: list[HistoryItem] = []
-        async for post in self._recent_posts(peer_id, min(count or cap, cap), topic_id, since, group_photos):
+        posts = [post async for post in self._recent_posts(
+            peer_id, min(count or cap, cap), topic_id, since, group_photos)]
+        # Prime previews oldest first without one RPC per history row.
+        for post in reversed(posts):
             msg = post[0]
             text, attach = post_content(post)
             if not text:
@@ -596,9 +696,11 @@ class TelegramSide:
                 who = chat_name
             else:
                 who = await self._sender_name(msg, names)
+            for member in post:
+                self._remember(peer_id, member.id, topic_id, who, text, int(member.date.timestamp()))
+            text = await self._with_reply(peer_id, msg, text)
             items.append(HistoryItem(msg.date, who, text, msg.id, media_kind(msg),
                                      attach=attach if len(post) > 1 else "", outgoing=bool(msg.out)))
-        items.reverse()
         return items
 
     async def render_items(self, peer_id: int, count: int | None,
@@ -994,7 +1096,8 @@ class TelegramSide:
 
         out: list[MissedMessage] = []
         since = dt.datetime.fromtimestamp(since_ts, dt.timezone.utc)
-        async for post in self._recent_posts(peer_id, cap, topic_id, since):
+        posts = [post async for post in self._recent_posts(peer_id, cap, topic_id, since)]
+        for post in reversed(posts):
             msg = post[-1]
             if msg.out:
                 continue
@@ -1002,9 +1105,10 @@ class TelegramSide:
             if not text:
                 continue
             sender = "" if private else await self._sender_name(post[0], names)
+            self._remember(peer_id, msg.id, topic_id, sender, text, int(msg.date.timestamp()))
+            text = await self._with_reply(peer_id, post[0], text)
             out.append(MissedMessage(int(msg.date.timestamp()), sender, text, msg.id,
                                      attach, any(self.mentions_me(m) for m in post)))
-        out.reverse()
         return out
 
     async def _sender_name(self, msg, cache: dict[int, str]) -> str:
@@ -1118,22 +1222,32 @@ class TelegramSide:
             self._own_ids[(peer_id, message_id)] = time.time()
         return message_id
 
-    async def send(self, peer_id: int, text: str, topic_id: int = 0, *, plain: bool = False) -> int | None:
+    async def send(self, peer_id: int, text: str, topic_id: int = 0, *, plain: bool = False,
+                   reply_to: int = 0) -> int | None:
         """Отправляет сообщение и возвращает его номер в Telegram.
 
         Для форума ответ уходит в нужную тему: у Telegram тема — это ответ
         на её корневое сообщение. В «General» пишут как в обычную группу.
         """
+        if reply_to:
+            # Telegram non-channel IDs are account-wide. Do not reply to a
+            # target from another dialog or from a different forum topic.
+            source = await self.client.get_messages(peer_id, ids=reply_to)
+            if (not isinstance(source, types.Message) or source.id != reply_to or not source.peer_id
+                    or utils.get_peer_id(source.peer_id) != peer_id
+                    or (topic_id and (topic_of(source) or GENERAL_TOPIC) != topic_id)):
+                return None
         self._sending[peer_id] = self._sending.get(peer_id, 0) + 1
         try:
             message = await self.client.send_message(peer_id, text,
-                                                     reply_to=reply_target(topic_id),
+                                                     reply_to=reply_to or reply_target(topic_id),
                                                      **({"parse_mode": None} if plain else {}))
         finally:
             self._sending[peer_id] -= 1
         message_id = getattr(message, "id", None)
         if message_id:
             self._own_ids[(peer_id, message_id)] = time.time()
+        self._remember(peer_id, message_id, topic_id, "Я", text, int(time.time()))
         return SentMessage(message_id, message_id) if message_id else None
 
     async def quote(self, peer_id: int, source_peer: int, message_id: int, topic_id: int = 0) -> int | None:
