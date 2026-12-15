@@ -13,7 +13,8 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bridge.codex import CodexAssistant
-from bridge.codex_podman import BROWSER_ARGS, PodmanSession
+from bridge.assistant import AssistantError
+from bridge.codex_podman import BROWSER_ARGS, LABEL, PodmanSession
 
 
 @asynccontextmanager
@@ -48,6 +49,8 @@ async def browser_client(container):
         await request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                      "clientInfo": {"name": "bridge-test", "version": "1"}})
         send({"method": "notifications/initialized"})
+        tools = await request("tools/list", {})
+        assert any(tool["name"] == "browser_navigate" for tool in tools["tools"]), tools
         yield tool
     finally:
         proc.stdin.close()
@@ -56,6 +59,61 @@ async def browser_client(container):
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
+            raise AssertionError("Playwright MCP did not stop after closing stdin")
+
+
+def chromium_running(cid):
+    result = subprocess.run(["podman", "exec", cid, "sh", "-c",
+                             'for exe in /proc/[0-9]*/exe; do '
+                             '[ "$(readlink "$exe")" != /usr/lib/chromium/chromium ] || exit 0; '
+                             'done; exit 1'], timeout=10)
+    assert result.returncode in (0, 1), result.returncode
+    return result.returncode == 0
+
+
+async def check_browser_closed(cid):
+    async with asyncio.timeout(8):
+        while chromium_running(cid):
+            await asyncio.sleep(0.1)
+
+
+def check_turn_closed(session):
+    leftover = subprocess.check_output(["podman", "ps", "--all", "--quiet", "--filter",
+                                        f"label={LABEL}={session.key}"], text=True).strip()
+    assert not leftover, "container still exists after the Codex turn"
+
+
+async def check_interrupted_browser(bot, root):
+    script = root / "slow-browser"
+    script.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'case "$(cat)" in cancel) turn=cancel;; timeout) turn=timeout;; *) exit 2;; esac\n'
+        'exec chromium --headless --disable-dev-shm-usage --remote-debugging-port=0 '
+        '--user-data-dir="/work/$turn" about:blank\n')
+    script.chmod(0o700)
+    bot.command = "/work/slow-browser"
+    for turn in ("cancel", "timeout"):
+        bot.timeout = 60 if turn == "cancel" else 12
+        task = asyncio.create_task(bot.ask(turn))
+        try:
+            async with asyncio.timeout(25):
+                while not (root / turn / "DevToolsActivePort").is_file():
+                    if task.done():
+                        await task
+                    await asyncio.sleep(0.1)
+            assert chromium_running(bot.podman.container), "test must interrupt a live browser"
+            if turn == "cancel":
+                task.cancel()
+                result, = await asyncio.gather(task, return_exceptions=True)
+                assert isinstance(result, asyncio.CancelledError), result
+            else:
+                result, = await asyncio.gather(task, return_exceptions=True)
+                assert isinstance(result, AssistantError) and "не ответил" in str(result), result
+            check_turn_closed(bot.podman)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 async def main():
@@ -71,9 +129,11 @@ async def main():
         fixture.mkdir()
         (fixture / "index.html").write_text(
             '<title>Bridge test</title><button onclick="document.title=\'Clicked\';'
-            "sessionStorage.setItem('clicked','yes')\">Test</button>")
+            "document.cookie='clicked=yes; max-age=3600'\">Test</button>")
+        fixture_session = PodmanSession(str(root))
         try:
-            cid = await bot.podman.start()
+            cid = await fixture_session.prepare(["sleep", "300"])
+            subprocess.run(["podman", "start", cid], check=True, stdout=subprocess.DEVNULL)
             def inside(*args):
                 return subprocess.check_output(["podman", "exec", cid, *args], text=True, timeout=30)
             inside("test", "!", "-e", str(private))
@@ -95,37 +155,60 @@ async def main():
                        and s["transport"]["command"] == "playwright-mcp" for s in servers), servers
             subprocess.run(["podman", "exec", "-d", cid, "python3", "-m", "http.server", "18082",
                             "--bind", "127.0.0.1", "--directory", "/work/site"], check=True)
+            assert not chromium_running(cid), "text-only container started Chromium"
             async with browser_client(cid) as tool:
+                assert not chromium_running(cid), "MCP discovery started Chromium"
                 page = await tool("browser_navigate", url="http://127.0.0.1:18082/")
                 assert "Bridge test" in page, page
+                assert chromium_running(cid), "first browser tool did not start Chromium"
                 await tool("browser_snapshot", filename="/work/page.yml")
                 snapshot = inside("cat", "/work/page.yml")
                 button = re.search(r'button "Test".*?\[ref=([^\]]+)', snapshot)
                 assert button, snapshot
                 await tool("browser_click", element="Test", target=button[1])
-            assert await bot.podman.start() == cid
+            await check_browser_closed(cid)
             async with browser_client(cid) as tool:
+                assert not chromium_running(cid), "new MCP client started Chromium before a tool call"
                 tabs = await tool("browser_tabs", action="list")
-                assert "Clicked" in tabs, tabs
-                answer = await tool("browser_evaluate", function="() => sessionStorage.getItem('clicked')")
-                assert '"yes"' in answer, answer
+                assert "Clicked" not in tabs, tabs
+                await tool("browser_navigate", url="http://127.0.0.1:18082/")
+                answer = await tool("browser_evaluate", function="() => document.cookie")
+                assert "clicked=yes" in answer, answer
                 await tool("browser_take_screenshot", type="png", filename="/work/out/screen.png")
+            await check_browser_closed(cid)
             bot._collect_images(before)
             [(screen, name)] = bot.take_images()
             assert name == "screen.png" and bot.photo_bytes(screen).startswith(b"\x89PNG\r\n\x1a\n")
+            await fixture_session.close()
 
             # Check the exact image payload from the installed CLI in a new and a resumed conversation.
-            shutil.copyfile(Path(__file__).with_name("codex_image_endpoint.py"), root / "image-endpoint.py")
-            subprocess.run(["podman", "exec", "-d", cid, "python3", "/work/image-endpoint.py"], check=True)
+            shutil.copyfile(Path(__file__).with_name("codex_image_endpoint.py"), root / "codex_image_endpoint.py")
+            endpoint = root / "codex-fixture"
+            endpoint.write_text(
+                "#!/usr/bin/python3\n"
+                "from codex_image_endpoint import Colors, Image, HTTPServer\n"
+                "import subprocess, threading, sys\n"
+                "for color in ('red', 'blue'):\n"
+                "    Image.new('RGB', (32, 32), color).save('/work/' + color + '.png')\n"
+                "with HTTPServer(('127.0.0.1', 18083), Colors) as server:\n"
+                "    threading.Thread(target=server.serve_forever, daemon=True).start()\n"
+                "    sys.exit(subprocess.call(['codex', *sys.argv[1:]]))\n")
+            endpoint.chmod(0o700)
+            bot.command = "/work/codex-fixture"
             bot.model = "gpt-5.5"
             bot.args = ["-c", 'model_provider="fixture"', "-c", 'model_providers.fixture.name="fixture"',
                         "-c", 'model_providers.fixture.base_url="http://127.0.0.1:18083/v1"',
                         "-c", 'model_providers.fixture.wire_api="responses"']
+            # An unavailable profile must only affect actual browser requests.
+            lock = root / "browser" / "SingletonLock"
+            lock.symlink_to("different-host-999999")
             answer = await bot.ask("Colors?", quote_images=["red.png", "blue.png"])
             assert answer == "#ff0000 #0000ff", answer
             thread = bot.session_id
             assert thread and await bot.ask("Again?", quote_images=["blue.png"]) == "#0000ff"
             assert bot.session_id == thread
+            assert await bot.ask("Simple question?") == "no images"
+            assert lock.readlink() == Path("different-host-999999"), "a text turn modified the browser lock"
             bot.reset()
 
             # Exercise the bridge's complete question → attachment path without a paid model call.
@@ -147,10 +230,13 @@ async def main():
             assert name == "drawing.png" and bot.photo_bytes(number).startswith(b"\x89PNG\r\n\x1a\n")
             document, = bot.take_files()
             assert document.name == "report.txt" and bot.file_bytes(document, maximum=1024) == b"report\r\n"
+            check_turn_closed(bot.podman)
+            await check_interrupted_browser(bot, root)
         finally:
+            await fixture_session.close()
             await bot.podman.close()
-        print("PODMAN VERIFIED: private mount, TLS roots, CLI, drawing, browser click, live tab, screenshot, "
-              "photo and file handoff, quoted images in new and resumed turns")
+        print("PODMAN VERIFIED: private mount, TLS roots, CLI, lazy Chromium, browser shutdown, saved cookie, "
+              "screenshot, text and file responses with unavailable browser, quoted images in new and resumed turns")
 
 
 if __name__ == "__main__":

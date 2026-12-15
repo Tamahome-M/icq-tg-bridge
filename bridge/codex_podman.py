@@ -14,12 +14,13 @@ import subprocess
 import sys
 
 from .assistant import AssistantError
+from .codex_profile import LABEL, recover_legacy_lock
 
 
 IMAGE = "localhost/telemotomax-codex:1"
-LABEL = "org.telemotomax.codex-workspace"
 PODMAN = ("podman", "--remote=false")
-BROWSER_ARGS = ["--cdp-endpoint", "http://127.0.0.1:9222", "--output-dir", "/work/out"]
+BROWSER_ARGS = ["--headless", "--sandbox", "--executable-path", "/usr/bin/chromium",
+                "--user-data-dir", "/work/browser", "--output-dir", "/work/out"]
 log = logging.getLogger("codex")
 
 
@@ -88,48 +89,34 @@ class PodmanSession:
             raise AssistantError("контейнер Codex должен монтировать только workdir в /work")
         return data
 
-    def _start(self):
+    def _prepare(self, argv):
         options = self._verified_options()
-        exists = subprocess.run([*PODMAN, "container", "exists", self.name], cwd="/",
-                                env=self.environment(), timeout=15)
-        if exists.returncode not in (0, 1):
-            raise AssistantError("не удалось открыть хранилище rootless Podman")
-        created = exists.returncode == 1
-        if created:
-            # The first keep-id creation can copy image layers to map their owners.
-            # Chromium's own zygote sandbox needs chroot in its private user namespace.
-            self._control("create", "--rm", "--init", "--name", self.name,
-                          "--label", f"{LABEL}={self.key}", *options,
-                          "--cap-add=SYS_CHROOT", IMAGE, timeout=180)
-        data = self._inspect(self.name, created)
-        first_use = self.container != data["Id"] or not data["State"]["Running"]
-        self.container = data["Id"]
-        if not data["State"]["Running"]:
-            self._control("start", self.container)
-        if first_use:
-            try:
-                self._control("exec", self.container, "/bin/sh", "/usr/local/bin/phone-browser", "--ready")
-            except (AssistantError, subprocess.TimeoutExpired) as exc:
-                self._control("rm", "--force", "--ignore", self.container)
-                self.container = ""
-                raise AssistantError(f"Chromium в контейнере не запустился: {exc}") from exc
+        # The CLI owns this container. Playwright starts Chromium only on a browser tool
+        # call. CLI exit also reaps any MCP/browser children, including on a timeout.
+        self.container = self._control(
+            "create", "--rm", "--init", "--interactive", "--name", self.name + "-turn",
+            "--hostname", self.name, "--label", f"{LABEL}={self.key}", *options,
+            "--cap-add=SYS_CHROOT", "--entrypoint", "/bin/sh", IMAGE, "-c",
+            'umask 077; mkdir -p "$HOME" "$CODEX_HOME" /work/out && exec "$@"', "codex-turn",
+            *argv, timeout=180)
+        self._inspect(self.container, created=True)
+        recover_legacy_lock(self.root, self.name, podman_env=self.environment())
         return self.container
 
-    async def start(self):
-        # Wait for any in-flight creation on cancellation so close() can reap it.
-        task = asyncio.create_task(asyncio.to_thread(self._start))
+    async def prepare(self, argv):
+        # The caller's finally removes our exact ID even if create finished after cancellation.
+        task = asyncio.create_task(asyncio.to_thread(self._prepare, argv))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             await asyncio.gather(task, return_exceptions=True)
-            await self.close()
             raise
 
     async def close(self):
         if self.container:
             container = self.container
             try:
-                await asyncio.to_thread(self._control, "stop", "--ignore", "--time=3", container)
+                await asyncio.to_thread(self._control, "rm", "--force", "--ignore", "--time=3", container)
                 self.container = ""
             except (OSError, subprocess.SubprocessError, AssistantError) as exc:
                 log.warning("не удалось остановить контейнер Codex: %s", exc)

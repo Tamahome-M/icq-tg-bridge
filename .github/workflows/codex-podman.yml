@@ -36,6 +36,7 @@ jobs:
           "$RUNNER_TEMP/quote-tests/bin/python" tests/test_codex_quotes.py
           "$RUNNER_TEMP/quote-tests/bin/python" tests/test_codex.py
           "$RUNNER_TEMP/quote-tests/bin/python" tests/test_codex_file_history.py
+          "$RUNNER_TEMP/quote-tests/bin/python" tests/test_codex_profile.py
           "$RUNNER_TEMP/quote-tests/bin/python" tests/test_codex_v8_files.py
       - name: Install rootless Podman tools
         run: |
