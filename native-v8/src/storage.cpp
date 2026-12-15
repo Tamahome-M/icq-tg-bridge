@@ -268,7 +268,7 @@ bool resetCapture(const std::string &name) {
     if (dot == std::string::npos || dash == std::string::npos || dash >= dot)
         return false;
     const std::string suffix = name.substr(dot);
-    return (suffix == ".jpg" || suffix == ".3gp" || suffix == ".amr") &&
+    return (suffix == ".jpg" || suffix == ".amr") &&
            resetDigits(name.substr(8, dash - 8)) &&
            resetDigits(name.substr(dash + 1, dot - dash - 1));
 }

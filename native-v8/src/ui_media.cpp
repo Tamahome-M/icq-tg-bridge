@@ -77,8 +77,10 @@ void Window::restoreCircle(uint32_t target, bool legacy) {
 void Window::reviewAttachment(const std::string &path, unsigned kind, uint32_t target, bool owned,
                               bool recovered) {
     struct stat st;
-    if (!target || stat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        if (owned && !recovered && !outgoingRequest_)
+    const bool regular = (owned ? lstat(path.c_str(), &st) : stat(path.c_str(), &st)) == 0 &&
+                         S_ISREG(st.st_mode);
+    if (!target || !regular || st.st_size <= 0) {
+        if (owned && regular && !recovered && !outgoingRequest_)
             unlink(path.c_str());
         info(u(!target ? "Не выбран чат" : "Файл недоступен или пуст"));
         return;
@@ -149,7 +151,9 @@ void Window::discardAttachment(bool keepCircle) {
             playPath_ = receivedPath_;
             downloadName_ = receivedName_;
         }
-        if (captureOwned_ && !(keepCircle && captureKind_ == 2))
+        struct stat st;
+        if (captureOwned_ && !(keepCircle && captureKind_ == 2) &&
+            !lstat(capturePath_.c_str(), &st) && S_ISREG(st.st_mode))
             unlink(capturePath_.c_str());
     }
     capturePath_.clear();

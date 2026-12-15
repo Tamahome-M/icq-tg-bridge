@@ -277,6 +277,8 @@ void Window::consume(const Event &e) {
                 }
                 continue;
             }
+            if (r.type != 0 && r.type != 1)
+                continue;
             Positions &positions = r.type == 1 ? groups : rosterContacts_;
             const uint32_t key = r.type == 1 ? r.groupId : r.uin;
             Positions::const_iterator at = positions.find(key);

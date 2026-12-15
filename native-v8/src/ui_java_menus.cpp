@@ -140,7 +140,7 @@ void Window::chatMenu() {
     row(v, "Копировать", "copy-message", id); // 4
     row(v, "Снять фото", "capture-photo", id);
     row(v, "Записать голосовое", "capture-voice", id);
-    if (recoveredCircles_.count(0))
+    if (recoveredCircles_.find(0) != recoveredCircles_.end())
         row(v, "Восстановить кружок сюда", "circle-restore-legacy", id);
     row(v, "Записать кружок", "capture-video", id);
     row(v, "Отправить файл", "upload-file", id);
