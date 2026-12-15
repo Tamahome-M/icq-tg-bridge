@@ -1333,7 +1333,18 @@ class Session:
         log.info("от телефона → %s: %d симв., канал %d, cookie %s",
                  self.server.name_of(target), len(text), channel, cookie[:4].hex())
         log.debug("от телефона → %s: %s", self.server.name_of(target), text[:300])
-        sent_id = await self.server.on_outgoing(int(target), text)
+        if channel == 1 and tlvs.has(C.TLV_TMM_REPLY_TO) and self.server.on_reply is not None:
+            # The first line is a short preview for legacy bridges. Only the
+            # TLV selects reply mode, never a user-supplied text prefix alone.
+            parent = tlvs.get(C.TLV_TMM_REPLY_TO)
+            preview, _, body = text.partition("\n")
+            if (len(parent) != 8 or not any(parent) or not body.strip()
+                    or not preview.startswith("[") or not preview.endswith("]") or len(preview) > 160):
+                log.warning("invalid reply envelope for %s", target)
+                return
+            sent_id = await self.server.on_reply(int(target), body, int.from_bytes(parent, "big"))
+        else:
+            sent_id = await self.server.on_outgoing(int(target), text)
         ref = self.server.message_ref(int(target), getattr(sent_id, "message_id", 0))
         if ref and self.quote_enabled(int(target)):
             await self.send_snac(C.ICBM, C.TMM_MESSAGE_REF,
@@ -2139,10 +2150,12 @@ class OscarServer:
                  quote_reference: Callable[[int, int | str], int] | None = None,
                  on_quiet_chats: Callable[[], Awaitable[None]] | None = None,
                  phonebook: Callable[[], Awaitable[tuple[list, bool]]] | None = None,
-                 audio_link: Callable[[int, str], str] | None = None):
+                 audio_link: Callable[[int, str], str] | None = None,
+                 on_reply: Callable[[int, str, int], Awaitable[int | None]] | None = None):
         self.cfg = cfg
         self.storage = storage
         self.on_outgoing = on_outgoing
+        self.on_reply = on_reply
         self.on_quote = on_quote
         self.quote_supported = quote_supported or (lambda uin: on_quote is not None)
         self.quote_reference = quote_reference

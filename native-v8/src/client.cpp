@@ -1144,10 +1144,14 @@ class Client::Impl : public Cancellation, public ReadWatch {
                 Reader r(random);
                 c.cookie = r.u64();
             }
-            send(4, 6,
-                 be64(c.cookie) + be16(1) + p8(decimal(c.uin)) + tlv(2, messageBody(c.text)) +
-                     tlv(3, std::string()),
-                 c.requestId);
+            std::string body = be64(c.cookie) + be16(1) + p8(decimal(c.uin)) +
+                               tlv(2, messageBody(c.text)) + tlv(3, std::string());
+            if (!c.nativeId.empty()) {
+                if (c.nativeId.size() != 8)
+                    throw Error("Неверный номер сообщения для ответа");
+                body += tlv(0x9007, c.nativeId);
+            }
+            send(4, 6, body, c.requestId);
             MessageRecord m;
             m.uin = m.sourceUin = c.uin;
             m.cookie = c.cookie;

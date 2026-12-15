@@ -181,7 +181,8 @@ const Expected plainChat[] = {{"Удалить чат...", "chat-delete"},
                               {"Записать кружок", "capture-video"},
                               {"Отправить файл", "upload-file"},
                               {"Отправить фото/видео", "upload-media"},
-                              {"Ответ...", "compose"}};
+                              {"Ответить", "reply"},
+                              {"Написать", "compose"}};
 const Expected fullChat[] = {{"Открыть ссылку", "urls"},
                              {"Удалить чат...", "chat-delete"},
                              {"Меню контакта", "contact-menu"},
@@ -199,9 +200,11 @@ const Expected fullChat[] = {{"Открыть ссылку", "urls"},
                              {"Цитировать сюда", "quote-here"},
                              {"Показать фото", "photo"},
                              {"Смотреть видео", "video-menu"},
-                             {"Ответ...", "compose"},
+                             {"Ответить", "reply"},
+                             {"Написать", "compose"},
                              {"Запрос авторизации", "auth-request"}};
 const Expected fullHistory[] = {{"Обсуждение", "discussion"},     {"Ещё", "history-more"},
+                                {"Ответить", "reply"},
                                 {"Цитировать", "quote-select"},   {"Цитировать сюда", "quote-here"},
                                 {"Смотреть видео", "video-menu"}, {"Показать фото", "photo"}};
 const Expected settings[] = {{"Учетная запись", "settings:account"},
@@ -414,7 +417,7 @@ class UiProbe {
                 "Fire on plain chat text has no generic Message window");
         w.key(KEYCODE_RSK);
         menu(w, plainChat, COUNT(plainChat),
-             "plain chat command labels and priority order match Java");
+             "plain chat has separate reply and compose actions");
         require(w.view().kind == View::Popup && w.view().context == "chat-menu" &&
                     w.view().selected == int(w.view().rows.size()) - 1 &&
                     index(w, "attachments") < 0 && index(w, "message-text") < 0,
@@ -530,20 +533,54 @@ class UiProbe {
         footer(w, "Назад", "Меню", "server history softkeys are Back / Menu");
         w.key(KEYCODE_RSK);
         menu(w, fullHistory, COUNT(fullHistory),
-             "server history context popup matches Java actions only");
+             "server history includes reply alongside Java actions");
         require(w.view().selected == int(w.view().rows.size()) - 1,
                 "server history popup selects last command");
+        choose(w, "reply");
+        require(w.reply_.nativeId == m.nativeId && w.editTitle_.contains(uiText("Ответ")) &&
+                    w.editUin_ == id && !w.editor_->text().contains(uiText("В ответ на")),
+                "history reply keeps reference separate from editable body");
+        w.finishEdit(false);
+        require(w.reply_.nativeId.empty() && w.reply_.preview.isEmpty(), "cancel clears reply");
+        chat(w, m);
+        w.chatMenu();
+        MessageRecord changed = message(id, 0);
+        changed.nativeId = std::string(8, 'z');
+        changed.text = "[Изменено] новое сообщение";
+        changed.cookie = 435;
+        changed.silent = true;
+        w.incoming(changed);
+        choose(w, "reply");
+        require(w.reply_.nativeId == m.nativeId, "popup reply target survives incoming event");
+        w.editor_->setText(uiText("Привет"));
+        submitted.clear();
+        w.finishEdit(true);
+        bool replied = false;
+        for (size_t i = 0; i < submitted.size(); ++i) {
+            const Command &c = submitted[i];
+            if (c.type == Command::SendMessage)
+                replied = c.uin == id && c.nativeId == m.nativeId &&
+                          c.text.find("[В ответ на: Привет, V8") == 0 &&
+                          c.text.find("]\nПривет") != std::string::npos;
+        }
+        require(replied && w.reply_.nativeId.empty() &&
+                    w.chats_[id].messages.back().text.find("[В ответ на:") == 0,
+                "reply sent to original message with one visible preview");
+        w.chatMenu();
+        choose(w, "compose");
+        require(w.reply_.nativeId.empty() && w.reply_.preview.isEmpty(), "new text has no reply");
+        w.finishEdit(false);
         for (unsigned kind = 1; kind <= 4; ++kind) {
             m = message(id, kind);
             m.token = "token";
             history(w, m, false);
             w.messageMenu();
-            require(w.view().kind == View::Popup && w.view().rows.size() == (kind == 2 ? 3U : 2U) &&
+            require(w.view().kind == View::Popup && w.view().rows.size() == (kind == 2 ? 4U : 3U) &&
                         index(w, kind == 1   ? "photo"
                                  : kind == 2 ? "video-menu"
                                  : kind == 3 ? "voice"
                                              : "file") >= 0,
-                    "history token exposes just quote-paste and matching media actions");
+                    "history token exposes reply, quote-paste and matching media actions");
         }
         m = message(id, 4);
         m.music = true;
@@ -627,8 +664,13 @@ class UiProbe {
         history(w, m, false);
         size_t depth = w.stack_.size();
         w.key(KEYCODE_RSK);
-        require(w.view().kind == View::History && w.stack_.size() == depth,
-                "plain history with no actions has no invented popup");
+        require(w.view().kind == View::Popup && w.stack_.size() == depth + 1 &&
+                    w.view().rows.size() == 1 && index(w, "reply") == 0,
+                "unreferenced history offers a text reply");
+        choose(w, "reply");
+        require(w.reply_.nativeId.empty() && !w.reply_.preview.isEmpty(),
+                "legacy history reply keeps a preview without inventing a reference");
+        w.finishEdit(false);
         c = w.contact(id);
         c->noAuth = false;
         c->inRoster = true;

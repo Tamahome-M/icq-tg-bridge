@@ -71,6 +71,10 @@ async def scenario(executable, folder, encryption, md5):
     blob = b'\xff\xd8' + bytes(range(256))*600
     photo = b'\xff\xd8native-image'
     avatar_hash = b'a'*16
+    replies = []
+    async def reply(uin, text, parent):
+        replies.append((uin, text, parent))
+        return type('Sent', (int,), {'message_id': 123457})(123457)
     async def outgoing(uin, text): sent.append((uin, text)); return type('Sent', (int,), {'message_id': 123456})(123456)
     async def history(uin, count, offset=0):
         if uin == second: raise ConnectionError('Сеть временно недоступна')
@@ -103,7 +107,7 @@ async def scenario(executable, folder, encryption, md5):
     server = OscarServer(cfg, store, outgoing, store.contacts, lambda uin: C.STATUS_ONLINE,
                          avatar=avatar, icon_hash=lambda uin: avatar_hash, fetch_attachment=attachment, fetch_history=history,
                          fetch_video=video, fetch_voice=voice, fetch_file=file, chat_list=chat_list, open_chat=open_chat,
-                         on_quote=quote, quote_supported=lambda uin: True, on_photo=send_photo, on_voice=send_voice,
+                         on_reply=reply, on_quote=quote, quote_supported=lambda uin: True, on_photo=send_photo, on_voice=send_voice,
                          on_video=send_video, on_file=send_file, chat_info=info, search=search,
                          on_privacy=on_privacy, on_remove=on_remove, phonebook=phonebook)
     server.on_typing = on_typing
@@ -180,6 +184,20 @@ async def scenario(executable, folder, encryption, md5):
         await phone.command(16, 11, who, source=who, ref=bytes.fromhex(ref['ref']))
         assert (await phone.response(11, 11))['flag']
         assert quotes == [(who, who, 123456)]
+        parent = bytes.fromhex(ref['ref'])
+        wire_text = '[В ответ на: Привет 😀]\nОтвет\nещё строка'
+        await phone.command(0, 410, who, text=wire_text, ref=parent)
+        follow = await phone.wait(lambda e: e.get('type') == 4 and
+                                  e.get('ref') == (123457).to_bytes(8, 'big').hex())
+        assert replies == [(who, 'Ответ\nещё строка', 123456)] and follow['uin'] == who
+        assert await server.confirm_read(who, 123457) == 1
+        await phone.wait(lambda e: e.get('type') == 4 and e.get('delivery') == 2 and
+                         e['cookie'] == follow['cookie'])
+        server.on_reply = None
+        await phone.command(0, 411, who, text=wire_text, ref=parent)
+        await phone.wait(lambda e: e.get('type') == 4 and e.get('ref') == ref['ref'])
+        assert sent[-1] == (who, wire_text) and len(replies) == 1
+        server.on_reply = reply
         await phone.command(3, 12, who, limit=10)
         page = await phone.response(12, 6)
         assert page['more'] and page['offset'] == 1 and page['messages'][0]['thread'] == second, page

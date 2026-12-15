@@ -31,6 +31,7 @@ import uuid
 import zlib
 from typing import Awaitable, Callable
 
+from ..updates import change_id
 from ..phonebook import phone_number
 from ..history import HistoryItem, MissedMessage, SentMessage, audio_filename, is_audio_file
 from ..quotes import QuoteContent, QuoteMedia, filename, check_size, save_bytes
@@ -387,8 +388,8 @@ class ExpressSide:
 
     async def _on_new_message(self, message) -> None:
         try:
-            if not (message.event == "message_new" or message.call) or message.edited \
-                    or message.deleted:
+            changed = message.edited or message.deleted
+            if not (message.event == "message_new" or message.call or changed) or not message.id:
                 return
             if message.outgoing:
                 # Своё сообщение страница показывает раньше, чем отправка
@@ -398,8 +399,8 @@ class ExpressSide:
                     return                      # отправлено самим мостом
                 if not self.cfg.mirror_outgoing:
                     return
-            text = describe_message(message)
-            if not text or not self._pass(message):
+            text = "" if message.deleted else describe_message(message)
+            if not changed and (not text or not self._pass(message)):
                 return
             where = self._locate(message.chat_id)
             if where is None:
@@ -413,6 +414,14 @@ class ExpressSide:
                 sender = "Я"
             elif self.cfg.show_sender_in_groups and not private:
                 sender = message.sender_name
+            if changed:
+                self._remember(message)
+                label = "[Удалено] Сообщение" if message.deleted else "[Изменено] " + text
+                revision = message.raw.get("editedAt") or 0
+                await self.on_message(peer, sender, label, int(time.time()), topic,
+                                      message_id=change_id(message.id, text=text, revision=revision,
+                                                           deleted=message.deleted))
+                return
             kind = media_kind(message)
             number = self._remember(message)
             log.debug("событие eXpress: сообщение %s в чате %s, %s%s",
@@ -480,8 +489,14 @@ class ExpressSide:
             raise RuntimeError("сообщение не появилось в чате eXpress")
         return self._own(message)
 
-    async def send(self, peer_id: int, text: str, topic_id: int = 0, *, plain: bool = False) -> int | None:
+    async def send(self, peer_id: int, text: str, topic_id: int = 0, *, plain: bool = False,
+                   reply_to: str = "") -> int | None:
         chat_id = await self._chat_id(peer_id, topic_id)
+        if reply_to:
+            source = await self._quote_source(peer_id, reply_to, topic_id)
+            if not source:
+                return None
+            return await self._sent(chat_id, self.client.send(chat_id, text, reply_to=source))
         return await self._sent(chat_id, self.client.send(chat_id, text))
 
     async def _send_bytes(self, peer_id: int, data: bytes, name: str, caption: str = "",

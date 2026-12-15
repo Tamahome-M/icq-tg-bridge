@@ -242,7 +242,9 @@ JS_WATCH = """() => {
   // Keep the last external position for snapshots, too: opening a chat for
   // bridge history/media itself reads it in the web client.
   window.__exInboxReads = new Map();
-  let prev = store.getState().chats;
+  let prev = store.getState().chats, messages = store.getState().messages;
+  const versions = rows => new Map((rows || []).map(e => [e.syncId, key(e)]));
+  let seenMessages = versions(messages);
   // Список чатов может досинхронизироваться уже после нас: событие старее
   // самого свежего из известных на старте — это история, а не новость.
   let floor = 0;
@@ -253,7 +255,22 @@ JS_WATCH = """() => {
     floor = Math.max(floor, (c.lastEvent && c.lastEvent.insertedAt) || 0);
   }
   store.subscribe(() => {
-    const chats = store.getState().chats;
+    const state = store.getState(), chats = state.chats;
+    // The modified item may no longer be the last event of an open chat.
+    // Ignore initial loads and history pages that were already edited.
+    let emitted;
+    if (state.messages !== messages) {
+      messages = state.messages;
+      const next = versions(messages);
+      for (const m of messages || []) {
+        if ((m.editedAt || m.deletedAt) && seenMessages.has(m.syncId) && seenMessages.get(m.syncId) !== next.get(m.syncId)) {
+          if (!emitted) emitted = new Set();
+          emitted.add(next.get(m.syncId));
+          window.__expressEmit(JSON.stringify(window.__exSlim(m)));
+        }
+      }
+      seenMessages = next;
+    }
     if (chats === prev) return;
     prev = chats;
     for (const c of chats) {
@@ -274,8 +291,11 @@ JS_WATCH = """() => {
       }
       const k = key(c.lastEvent);
       if (last.get(c.groupChatId) === k) continue;
+      const e = c.lastEvent, before = last.get(c.groupChatId);
       last.set(c.groupChatId, k);
-      if (c.lastEvent && (c.lastEvent.insertedAt || 0) > floor) window.__expressEmit(JSON.stringify(window.__exSlim(c.lastEvent)));
+      if (e && !(emitted && emitted.has(k)) && ((e.insertedAt || 0) > floor ||
+                ((e.editedAt || e.deletedAt) && before && before.startsWith(e.syncId + '|'))))
+        window.__expressEmit(JSON.stringify(window.__exSlim(e)));
     }
   });
   // «Печатает»: Map чат -> Map человек -> чем занят. Себя не считаем.
@@ -588,6 +608,9 @@ class ExpressClient:
         if not isinstance(quote, str) or not quote:
             quote = (reply.get("payload") or {}).get("body")
         quoted = " ".join(quote.split()) if isinstance(quote, str) else ""
+        if not quoted and (reply.get("senderHuid") or reply.get("syncId")
+                           or (reply.get("payload") or {}).get("type")):
+            quoted = "сообщение"
         if quoted:
             if len(quoted) > QUOTE_CHARS:
                 quoted = quoted[:QUOTE_CHARS].rstrip() + "…"
@@ -1028,7 +1051,7 @@ class ExpressClient:
                     return message
         return None
 
-    async def send(self, chat_id: str, text: str) -> Message | None:
+    async def send(self, chat_id: str, text: str, *, reply_to: Message | None = None) -> Message | None:
         """Отправить текст в чат. Возвращает сообщение, как оно легло в чат,
         или None, если за SEND_TIMEOUT оно там не появилось."""
         text = text.strip("\n")
@@ -1041,6 +1064,22 @@ class ExpressClient:
                 await self._writable()
                 before = {m.id for m in await self._loaded(chat_id)}
                 await self._clear_input()       # остатки «печатает» и черновик
+                if reply_to:
+                    if reply_to.deleted or reply_to.chat_id != chat_id:
+                        return None
+                    node = await self._source_node(reply_to)
+                    if node is None:
+                        return None
+                    await node.scroll_into_view_if_needed()
+                    await node.click(button="right")
+                    item = self._page.locator(
+                        ".react-contextmenu--visible .react-contextmenu-item:not(.react-contextmenu-item--disabled)"
+                    ).filter(has=self._page.get_by_text("Ответить", exact=True))
+                    if not await item.count() or not await item.first.is_visible():
+                        await self._page.keyboard.press("Escape")
+                        return None
+                    await item.first.click()
+                    before = {m.id for m in await self._loaded(chat_id)}
                 await self._type(text)
                 await self._page.keyboard.press("Enter")
                 return await self._sent(chat_id, before, SEND_TIMEOUT)
