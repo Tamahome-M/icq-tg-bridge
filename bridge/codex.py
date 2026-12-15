@@ -80,7 +80,8 @@ class CodexAssistant(Assistant):
 
     def _images_prompt(self) -> str:
         if self.podman:
-            prompt = (" Работай с веб-страницами в своём браузере через инструменты browser. "
+            prompt = (" Используй инструменты browser, когда нужно открыть страницу или выполнить "
+                    "действие на сайте. Закончив работу со страницами, вызови browser_close. "
                     "Для схем и графиков доступен Python с Pillow. "
                     "Чтобы прислать скриншот или программно нарисованную картинку, "
                     "сохрани её в PNG или JPEG непосредственно в /work/out. "
@@ -289,27 +290,27 @@ class CodexAssistant(Assistant):
         env = self.podman.environment() if self.podman else dict(os.environ)
         env.setdefault("TERM", "dumb")
         started = time.monotonic()
+        resuming = "resume" in argv
         try:
             if self.podman:
-                container = await self.podman.start()
-                # A crashed bridge can leave podman exec's remote process alive.
-                argv = [*PODMAN, "exec", "--interactive", container, "timeout", "--kill-after=3s",
-                        str(max(1, math.ceil(self.timeout)) + 5), *argv]
+                # Bound the turn even if the bridge itself dies during the attached command.
+                container = await self.podman.prepare(["timeout", "--kill-after=3s",
+                                                       str(max(1, math.ceil(self.timeout)) + 5), *argv])
+                argv = [*PODMAN, "start", "--attach", "--interactive", container]
             returncode, out, err = await self._communicate(argv, text, env, cwd="/" if self.podman else None)
-        except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
-            if self.podman:
-                await self.podman.close()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+        except asyncio.TimeoutError as exc:
             raise AssistantError(f"не ответил за {int(self.timeout)} с") from exc
         except (OSError, subprocess.SubprocessError) as exc:
             raise AssistantError(f"не запустился: {exc}") from exc
+        finally:
+            if self.podman:
+                await self.podman.close()
         stderr = err.decode(errors="replace").strip()
         reply = self._parse(out)
         if returncode or reply is None:
             detail = str(reply.get("result") or "") if reply and reply.get("is_error") else stderr
             missing = ("no session found", "no conversation found", "no rollout found", "could not find session")
-            if "resume" in argv and any(reason in detail.lower() for reason in missing):
+            if resuming and any(reason in detail.lower() for reason in missing):
                 return None
             if reply and reply.get("is_error"):
                 return reply
