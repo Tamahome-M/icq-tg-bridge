@@ -104,6 +104,7 @@ Window::Window(const std::string &dir)
             SLOT(mediaPosition(unsigned int, unsigned int)));
     connect(&capture_, SIGNAL(error(const QString &)), this, SLOT(captureError(const QString &)));
     connect(&capture_, SIGNAL(cancelled()), this, SLOT(captureCancelled()));
+    connect(&capture_, SIGNAL(videoDialogClosed()), this, SLOT(videoDialogClosed()));
     connect(&capture_, SIGNAL(ready(const QString &, const QString &)), this,
             SLOT(captureReady(const QString &, const QString &)));
     // Native input modes cache their UI interface at activation. Install it

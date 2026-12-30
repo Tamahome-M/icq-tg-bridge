@@ -337,10 +337,13 @@ bool CameraUiV8::eventFilter(QObject *object, QEvent *event) {
         return false;
     // PixmapVF publishes the buffer first. Its event 1000 only emits
     // updateVF(), which would queue a Paint for every frame on the inside.
-    // The outer LCD reads the published buffer independently on its timer.
+    // Coalesce publications until the next poll and the shell's Painted ACK.
     if (cover_ && cover_->outerOnly() && !pendingInsert_ && event->type() == QEvent::User &&
-        named(object, "CAM_UI_PixmapVF"))
-        return object == cachedViewfinder(cameraModel());
+        named(object, "CAM_UI_PixmapVF") && object == cachedViewfinder(cameraModel())) {
+        if (cover_->active())
+            cover_->framePublished();
+        return true;
+    }
     // Replace only this video dialog's live VF, leaving the control widgets,
     // confirmation screen, and all other cameras alone.
     if (cover_ && !pendingInsert_ && event->type() == QEvent::Paint &&

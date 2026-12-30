@@ -53,7 +53,7 @@ CameraCover::CameraCover(int seconds)
     : QObject(0), api_(0), client_(0), constructed_(false), created_(false), ready_(false),
       waiting_(false), shown_(false), lost_(false), recording_(false), pending_(false),
       stopping_(false), starting_(false), panelFailed_(false), sentFrame_(false), configured_(false),
-      checkedIndicators_(false), indicators_(false),
+      checkedIndicators_(false), indicators_(false), freshFrame_(false),
       source_("-"), cliState_("-"), failure_(0), width_(0), height_(0), format_(0),
       previewWidth_(0), previewHeight_(0),
       limit_(seconds), lastPress_(0), lastSend_(0), lastAck_(0), missingModelSince_(-1),
@@ -162,6 +162,7 @@ bool CameraCover::active() const {
 void CameraCover::close() {
     panel_.release();
     panelTime_ = QTime();
+    freshFrame_ = false;
     panelFailed_ = false;
     if (client_) {
         disconnect(client_, 0, this, 0);
@@ -337,14 +338,15 @@ bool CameraCover::tick(void *model, bool recording) {
         }
         return true;
     }
-    // Leave time for the native recorder between secondary LCD updates.
-    // Shutter, timer transitions and the ACK heartbeat remain on the UI tick.
-    if (closed && recording && shown_ && !pending_ && !panelTime_.isNull() &&
+    // A new camera image can be presented on the next poll after Painted.
+    // Fall back to the usual poll interval if the VF has stopped notifying.
+    if (closed && recording && !freshFrame_ && shown_ && !pending_ && !panelTime_.isNull() &&
         panelTime_.elapsed() < 180 && now - lastAck_ < 700 &&
         controlsSecond_ == elapsed_.elapsed() / 1000)
         return true;
     if (closed)
         panelTime_.start();
+    freshFrame_ = false;
     bool copied = copyFrame(model);
     if (copied)
         lastFrame_.start();

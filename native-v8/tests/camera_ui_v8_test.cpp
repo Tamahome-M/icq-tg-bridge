@@ -245,7 +245,7 @@ typedef void (*Action)(void *);
 typedef void *(*Get)(void *);
 // The video dialog can change the display range at shutter time without
 // reallocating the 240x320 pixmaps. Leave the old pixels outside it intact.
-unsigned char *publishFrame(void *lib, void *vf, int w, int h, int marker) {
+unsigned char *publishFrame(void *lib, void *vf, int w, int h, int marker, bool notify = false) {
     void *buffer = symbol<void *(*)(void *, bool)>(lib, "_ZN9CAM_UI_VF11grabBufferWEb")(vf, false);
     assert(buffer);
     void *image = symbol<Get>(lib, "_ZN17CAM_CORE_VFBuffer8getImageEv")(buffer);
@@ -258,7 +258,11 @@ unsigned char *publishFrame(void *lib, void *vf, int w, int h, int marker) {
             p[1] = y;
             p[2] = marker;
         }
-    symbol<Action>(lib, "_ZN9CAM_UI_VF12notifyUpdateEv")(vf);
+    if (notify) {
+        symbol<Action>(lib, "_ZN15CAM_UI_PixmapVF12notifyUpdateEv")(vf);
+        qApp->processEvents();
+    } else
+        symbol<Action>(lib, "_ZN9CAM_UI_VF12notifyUpdateEv")(vf);
     return pixels;
 }
 void checkRange(const QPixmap &picture, int x0, int y0, int side, int marker, bool closed) {
@@ -596,6 +600,17 @@ void coverTest(void *lib, void **modelTable) {
     assert(cover.configured_ && cover.shown_ && !cover.waiting_);
     begin(cover.client_);
     assert(cover.configured_ && cover.shown_);
+    // A publication during recording is due at the next control tick. While
+    // openwindow still owns the last surface, keep only the newest frame.
+    cover.panelTime_.start();
+    publishFrame(lib, vf, 240, 320, 100, true);
+    assert(ui.pollCover() && cover.waiting_ && output.scanLine(52)[12 * 3 + 2] == 100);
+    publishFrame(lib, vf, 240, 320, 200, true);
+    assert(ui.pollCover() && cover.waiting_ && output.scanLine(52)[12 * 3 + 2] == 100);
+    publishFrame(lib, vf, 240, 320, 254, true);
+    receive(cover.client_, 25, 0);
+    assert(ui.pollCover() && cover.waiting_ && output.scanLine(52)[12 * 3 + 2] == 254);
+    receive(cover.client_, 25, 0);
     // A tick soon after sending must not grab the recorder's VF again.
     memset(model.bytes + 0x1ac, 0, 4);
     cover.panelTime_.start();
